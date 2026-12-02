@@ -179,6 +179,18 @@ export function isSingingContext(userText = "", rawReply = "") {
   return /唱(一?首|个?歌|段|句|给我听|一下|起来|完|一遍|两句|几句)|哼唱|清唱|轻轻哼|小声哼|轻唱|哼起|跟着节奏|曲调|旋律|歌词|啦啦啦|哼着/.test(combined);
 }
 
+// 提取“前半句说话 + 引号内唱词 + 后半句说话”三明治结构，用于唱歌模式兜底分段
+function splitQuotedLyric(rawText = "") {
+  const normalized = (rawText || "").replace(/\r?\n+/g, " ").replace(/\s{2,}/g, " ").trim();
+  const m = normalized.match(/^(.*?)[“"「]([^”"」]{4,})[”"」](.*)$/);
+  if (!m) return null;
+  const before = m[1].replace(/[“”"「」]/g, "").trim();
+  const lyric = m[2].replace(/[“”"「」]/g, "").trim();
+  const after = m[3].replace(/[“”"「」]/g, "").trim();
+  if (!lyric) return null;
+  return { before, lyric, after };
+}
+
 // 标签文本校验：剔除白名单外标签；去标签后须与原文逐字一致（只插不改）；控制类≤1、富语言≤2
 function sanitizeTaggedText(tagged, original) {
   tagged = (tagged || "").trim();
@@ -277,13 +289,12 @@ export async function generateTtsStyle(
           "格式：{\"mode\":\"speak\"|\"sing\",\"instruction\":\"...\",\"ambience\":\"...\",\"seedPrompt\":\"...\"}",
           "",
           "字段规则：",
-          "1) mode：若角色回复中实际在唱歌或哼唱（包含唱出的歌词/哼鸣），填 \"sing\"；若只是普通说话或拒绝唱歌，填 \"speak\"。",
-          "2) instruction（mode=speak 时填，不超过30字）：只描述说话情绪与语气（如“语气轻松带点调侃，语速自然紧凑”），不含台词原文。【硬性禁令】绝不出现“慢/缓慢/偏慢/放慢/放缓/轻缓/舒缓/拉长/停顿/呼吸/叹息/上扬/尾音上扬”等拖慢节奏的词，也不写背景音乐或环境音。",
+          "1) mode：【最关键规则】只要角色回复里包含哪怕 1 句唱出来的歌词或哼唱（即使前后夹着抱怨、撒娇、收尾等说话台词，例如“说话 + 引号内唱一句 + 说话”），mode 也必须填 \"sing\"，绝对不能填 \"speak\"！只有整段完全没有唱词（或明确拒绝唱歌）时，才填 \"speak\"。",
+          "2) instruction（仅 mode=speak 时填，不超过30字）：只描述说话情绪与语气（如“语气轻松带点调侃，语速自然紧凑”），不含台词原文。【硬性禁令】绝不出现“慢/缓慢/偏慢/放慢/放缓/轻缓/舒缓/拉长/停顿/呼吸/叹息/上扬/尾音上扬”等拖慢节奏的词，也不写背景音乐或环境音。",
           "3) ambience（仅 mode=speak 时可选填，≤15字）：【克制使用，大多数日常对话请留空\"\"！】只有当聊天上文或角色动作中明确处于鲜明的具体环境（如下雨、海边、咖啡馆、夜晚街头、列车车厢、厨房做饭、篝火旁、风声、打字办公等），且加一点极轻环境音能明显增强沉浸感时，才填一句简短环境音（如“窗外微弱细雨声”“咖啡馆轻柔环境音”“远处轻柔海浪声”）；普通闲聊一律填 \"\"。",
           "4) seedPrompt（仅 mode=sing 时填，mode=speak 时留空\"\"）：写一段给 Seed Audio 1.5 的完整中文音频导演提示词：",
           "   - 必须使用 @Audio1 指定主唱音色；",
-          "   - 若回复前半句是说话、后半句是唱词（或唱完后补了一句说话），必须明确区分哪句是“说话”、哪句是“唱出来”；",
-          "   - 唱段要明确写出“搭配轻柔温暖的木吉他/轻钢琴抒情曲调伴奏（音量轻柔衬托人声），带优美流畅的旋律真正唱出来而不是朗读”（仅当用户明确要求清唱时改为无伴奏纯人声清唱）；",
+          "   - 必须分段明确区分说话和演唱：若有开头说话，写“先用自然口语说：‘……’”；随即写“柔和温暖的木吉他/轻钢琴伴奏响起，@Audio1 切入歌唱状态，用清晰、舒缓优美的抒情旋律真正唱出以下歌词（必须唱出曲调，绝不是朗读或念白）：‘……’”（仅当用户明确要求清唱时改为无伴奏清唱）；若有结尾说话，写“唱完后伴奏渐弱淡出，回到自然口语说：‘……’”；",
           "   - 引号内的台词与歌词必须严格保留待合成台词原文，不要擅自增删或改写词句。"
         ].join("\n")
       : [
@@ -328,14 +339,24 @@ export async function generateTtsStyle(
       return result;
     }
     if (isSeedAudio) {
-      result.mode = parsed.mode === "sing" ? "sing" : "speak";
-      if (wantInstruction && parsed.instruction) {
-        result.instruction = sanitizeSeedAudioInstruction(parsed.instruction);
+      let mode = parsed.mode === "sing" ? "sing" : "speak";
+      const rawInstr = typeof parsed.instruction === "string" ? parsed.instruction : "";
+      const hasQuotedLyric = Boolean(splitQuotedLyric(text));
+      const looksRefusal = /不唱|不想唱|唱不了|不会唱|没法唱/.test(text) && !hasQuotedLyric;
+      // 代码层硬兜底：防止导演自己在 instruction 里写到“唱歌/哼唱”却把 mode 误填成 speak，
+      // 或唱歌语境下回复带引号唱词被漏判
+      if (mode !== "sing" && !looksRefusal && (/唱歌|哼唱|清唱|演唱|唱出来/.test(rawInstr) || (singHint && hasQuotedLyric))) {
+        mode = "sing";
       }
-      if (result.mode === "speak" && parsed.ambience) {
-        result.ambience = sanitizeSeedAudioAmbience(parsed.ambience);
-      }
-      if (result.mode === "sing" && typeof parsed.seedPrompt === "string") {
+      result.mode = mode;
+      if (result.mode === "speak") {
+        if (wantInstruction && rawInstr) {
+          result.instruction = sanitizeSeedAudioInstruction(rawInstr);
+        }
+        if (parsed.ambience) {
+          result.ambience = sanitizeSeedAudioAmbience(parsed.ambience);
+        }
+      } else if (typeof parsed.seedPrompt === "string") {
         const sp = parsed.seedPrompt.trim().slice(0, 600);
         if (sp && sp.includes("@Audio1")) result.seedPrompt = sp;
       }
@@ -457,20 +478,32 @@ export async function deleteVoiceSeedAudio() {
 }
 
 export function buildSeedAudioPrompt(text, lang = "zh", instruction = "", opts = {}) {
+  const mode = opts?.mode === "sing" ? "sing" : "speak";
+  if (mode === "sing") {
+    if (opts?.seedPrompt && opts.seedPrompt.includes("@Audio1")) {
+      const sp = opts.seedPrompt.trim();
+      return sp.indexOf("@Audio1") > 25 ? `全程使用 @Audio1 的同一音色表演：${sp}` : sp;
+    }
+    const langSing = lang === "ja" ? "用日语" : "";
+    const parts = splitQuotedLyric(text);
+    if (parts) {
+      const segs = ["使用 @Audio1 的音色表演："];
+      if (parts.before) segs.push(`先用自然口语说：“${parts.before}”；`);
+      segs.push(`随即柔和温暖的木吉他或轻钢琴伴奏响起，由同一声音 @Audio1 切入歌唱状态，${langSing}用清晰优美的抒情曲调真正唱出以下歌词（必须唱出完整旋律，绝不是念白或朗读）：“${parts.lyric}”`);
+      if (parts.after) segs.push(`；唱完后伴奏渐弱淡出，回到自然口语说：“${parts.after}”。`);
+      else segs.push("。");
+      return segs.join("");
+    }
+    const cleanSing = (text || "").replace(/\r?\n+/g, " ").replace(/[“”"]/g, "").replace(/\s{2,}/g, " ").trim();
+    return `使用 @Audio1 的音色，搭配极轻柔温暖的钢琴或木吉他抒情曲调伴奏（音量轻柔衬托人声），${langSing}温柔真切地唱出以下内容（带优美流畅的旋律，真正唱出来而不是朗读）：\n“${cleanSing}”`;
+  }
+
   // 合并换行，避免 Seed Audio 1.5 在换行处插入过长的戏剧性停顿；替换内部双引号防止破坏外层引号边界
   const cleanText = (text || "")
     .replace(/\r?\n+/g, " ")
     .replace(/[“”"]/g, "")
     .replace(/\s{2,}/g, " ")
     .trim();
-  const mode = opts?.mode === "sing" ? "sing" : "speak";
-  if (mode === "sing") {
-    if (opts?.seedPrompt && opts.seedPrompt.includes("@Audio1")) {
-      return opts.seedPrompt;
-    }
-    const langSing = lang === "ja" ? "用日语" : "";
-    return `使用 @Audio1 的音色，搭配极轻柔温暖的钢琴或木吉他抒情曲调伴奏（音量轻柔衬托人声），${langSing}温柔真切地唱出以下内容（带优美流畅的旋律，真正唱出来而不是朗读）：\n“${cleanText}”`;
-  }
 
   const rawInstr = (instruction || "").trim();
   const isPhone = /电话音/.test(rawInstr);
