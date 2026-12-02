@@ -29,6 +29,7 @@ import {
   translateToJapanese, normalizeTtsText,
   cloneVoiceQwenAudio, deleteVoiceQwenAudio, synthesizeSpeechQwenAudio,
   QWEN_AUDIO_TTS_FLASH, QWEN_AUDIO_TTS_PLUS,
+  cloneVoiceSeedAudio, deleteVoiceSeedAudio, synthesizeSpeechSeedAudio,
 } from "./lib/voice.js";
 import {
   POINT_DEFAULTS, getConfig as getPointConfig, isEnabled as pointsEnabled,
@@ -184,12 +185,14 @@ function loadSoulFromFile() {
 // 按声音渠道选择合成 / 克隆 / 删除函数，新增渠道只需在此登记
 // 默认渠道为 cosyvoice（支持流式，多数角色在用）
 // qwen-audio = Qwen-Audio-TTS flash，qwen-audio-plus = plus（仅模型名不同）
-const TTS_CHANNELS = ["cosyvoice", "qwen-audio", "qwen-audio-plus"];
+// seed-audio-1.5 = 字节火山方舟 Seed Audio 1.5（零样本参考音频，voice_id 存参考音频 OSS URL）
+const TTS_CHANNELS = ["cosyvoice", "qwen-audio", "qwen-audio-plus", "seed-audio-1.5"];
 const QWEN_AUDIO_CHANNELS = new Set(["qwen-audio", "qwen-audio-plus"]);
 function qwenAudioModel(channel) {
   return channel === "qwen-audio-plus" ? QWEN_AUDIO_TTS_PLUS : QWEN_AUDIO_TTS_FLASH;
 }
 function pickSynthFn(channel) {
+  if (channel === "seed-audio-1.5") return synthesizeSpeechSeedAudio;
   if (QWEN_AUDIO_CHANNELS.has(channel)) {
     const model = qwenAudioModel(channel);
     return (text, voiceId, lang, instruction) => synthesizeSpeechQwenAudio(text, voiceId, lang, instruction, model);
@@ -197,9 +200,11 @@ function pickSynthFn(channel) {
   return synthesizeSpeechCosyVoice;
 }
 function pickDeleteVoiceFn(channel) {
+  if (channel === "seed-audio-1.5") return deleteVoiceSeedAudio;
   return QWEN_AUDIO_CHANNELS.has(channel) ? deleteVoiceQwenAudio : deleteVoiceCosyVoice;
 }
 function pickCloneVoiceFn(channel) {
+  if (channel === "seed-audio-1.5") return cloneVoiceSeedAudio;
   if (QWEN_AUDIO_CHANNELS.has(channel)) {
     const model = qwenAudioModel(channel);
     return (audioUrl, charId) => cloneVoiceQwenAudio(audioUrl, charId, model);
@@ -1743,7 +1748,8 @@ async function triggerSpecialCall(sessionId, userId, type, value, { skipSessionC
         personality: char.personality || "",
         mood: gentle ? "soft" : moodState.mood,
         wantInstruction: instructionEnabled,
-        wantTags
+        wantTags,
+        channel: ch
       }).catch(() => ({ instruction: "", tagged: ttsInput }));
       if (style.instruction) callInstruction += `，${style.instruction}`;
       if (wantTags) ttsInput = style.tagged || ttsInput;
@@ -3898,7 +3904,7 @@ async function handleRequest(req, res) {
             const replyMood = await moodUpdatePromise.catch(() => mood);
             const style = await generateTtsStyle(ttsInput, {
               charName: char?.name || "", personality: char?.personality || "", mood: replyMood,
-              wantInstruction: instructionEnabled, wantTags
+              wantInstruction: instructionEnabled, wantTags, channel: ch
             }).catch(() => ({ instruction: "", tagged: ttsInput }));
             instruction = style.instruction || "";
             if (wantTags) ttsInput = style.tagged || ttsInput;
@@ -4551,7 +4557,8 @@ setInterval(async () => {
             personality: char.personality || "",
             mood: callMood,
             wantInstruction: instructionEnabled,
-            wantTags
+            wantTags,
+            channel: ch
           }).catch(() => ({ instruction: "", tagged: ttsInput }));
           if (wantTags) ttsInput = style.tagged || ttsInput;
           const callInstruction = style.instruction ? `带电话音效果，${style.instruction}` : "带电话音效果";

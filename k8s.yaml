@@ -99,6 +99,12 @@ spec:
                   key: deepseek_api_key
             - name: DEEPSEEK_API_URL
               value: 'https://api.deepseek.com'
+            - name: ARK_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tornado-secret
+                  key: ark_api_key
+                  optional: true
             - name: OPENAI_TRANSCRIPTION_MODEL
               value: 'qwen3.6-plus'
             - name: PROACTIVE_IDLE_MINUTES

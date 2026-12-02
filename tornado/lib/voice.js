@@ -1,7 +1,7 @@
-// 语音克隆 / TTS 合成（CosyVoice / Qwen-TTS / Qwen-Omni）+ 相关 LLM 辅助
+// 语音克隆 / TTS 合成（CosyVoice / Qwen-Audio-TTS / Seed Audio 1.5）+ 相关 LLM 辅助
 import crypto from "node:crypto";
 import { WebSocket } from "ws";
-import { OPENAI_API_KEY, OPENAI_MODEL, openai } from "./config.js";
+import { OPENAI_API_KEY, OPENAI_MODEL, ARK_API_KEY, ARK_API_URL, SEED_AUDIO_MODEL, openai } from "./config.js";
 import { uploadToOss } from "./oss.js";
 
 export function pcm16ToWav(pcmBuf, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
@@ -153,6 +153,18 @@ function sanitizeInstruction(s) {
     .trim();
 }
 
+// Seed Audio 1.5 专用 instruction 过滤：在常规防拖慢基础上，额外剔除易触发
+// 拉长停顿/频繁换气/凭空生成 BGM 或环境音效的词
+function sanitizeSeedAudioInstruction(s) {
+  return sanitizeInstruction(s)
+    .replace(/(轻缓|舒缓|悠缓|拉长停顿|长停顿|停顿明显|深呼吸|频繁换气|叹息声?|呼吸感)/g, "")
+    .replace(/(背景音乐|配乐|BGM|环境音|白噪音|音效)/gi, "")
+    .replace(/[，,、]{2,}/g, "，")
+    .replace(/^[，,、\s]+|[，,、\s]+$/g, "")
+    .slice(0, 36)
+    .trim();
+}
+
 // 标签文本校验：剔除白名单外标签；去标签后须与原文逐字一致（只插不改）；控制类≤1、富语言≤2
 function sanitizeTaggedText(tagged, original) {
   tagged = (tagged || "").trim();
@@ -229,27 +241,38 @@ export async function injectAudioTags(text, { mood = "", personality = "" } = {}
 
 // 一次 LLM 调用同时产出「语速语调指令」与「带情感/拟声标签的台词」，两者基于同一情绪判断，
 // 避免 instruction 与标签各判各的、情绪相反导致音色漂移。
+// channel="seed-audio-1.5" 时走专用提示词：禁标签、严控语速紧凑、禁止提及环境音/配乐/呼吸停顿。
 // 返回 { instruction, tagged }；wantInstruction / wantTags 控制各自是否生成
-export async function generateTtsStyle(text, { charName = "", personality = "", mood = "", wantInstruction = true, wantTags = true } = {}) {
+export async function generateTtsStyle(text, { charName = "", personality = "", mood = "", wantInstruction = true, wantTags = true, channel = "" } = {}) {
   const result = { instruction: "", tagged: text };
   if (!text || !text.trim()) return result;
-  if (!wantInstruction && !wantTags) return result;
+  const isSeedAudio = channel === "seed-audio-1.5";
+  const effectiveWantTags = isSeedAudio ? false : wantTags;
+  if (!wantInstruction && !effectiveWantTags) return result;
   try {
-    const sys = [
-      "你是语音合成风格助手。基于角色台词与当前情绪，先在心里确定一个统一的情绪基调，然后据此同时产出两部分，二者情绪必须一致，不得相互矛盾：",
-      wantInstruction ? "1) instruction：一句不超过40字的朗读风格指令，只描述语速/语调/情感状态，不含任何台词原文或引号内容。【硬性禁令】绝不出现“慢/缓慢/偏慢/放慢/放缓”等拖慢语速的字眼，语速一律用“正常/自然/偏快”；也绝不出现“上扬/尾音上扬/语调上扬”等描述。开心俏皮兴奋生气着急偏快，其余自然。" : "",
-      wantTags ? [
-        "2) tagged：在台词原文中插入情感/拟声标签后的完整文本，一个字都不改台词，只插标签。",
-        `控制类标签（放句首定情绪基调，整段最多1个，选不准可不加）：${AUDIO_CONTROL_TAGS.map((t) => `[${t}]`).join(" ")}`,
-        `富语言标签（在真的发生该动作处点缀，如笑→[giggles]、叹息→[sighing]、倒吸气→[gasp]）：${AUDIO_RICH_TAGS.map((t) => `[${t}]`).join(" ")}`,
-        "只能用上面列出的标签，禁止发明；控制类标签必须和 instruction 的情绪一致（如 instruction 说生气，就用 [angry]，不能用温柔类）。"
-      ].join("\n") : "",
-      "以严格 JSON 输出，不要解释、不要代码块，格式：{\"instruction\":\"...\",\"tagged\":\"...\"}"
-    ].filter(Boolean).join("\n");
+    const sys = isSeedAudio
+      ? [
+          "你是 Seed Audio 1.5 语音表演风格助手。基于角色台词与当前情绪，生成一句简短的说话语气指令，用于驱动单人纯人声口语对话：",
+          "1) instruction：不超过30字的纯情绪与语气描述（例如“语气轻松带点调侃，语速自然紧凑”或“语气温柔关切，语速自然流畅”），不含任何台词原文或引号。",
+          "2) 【硬性禁令】绝不出现“慢/缓慢/偏慢/放慢/放缓/轻缓/舒缓/拉长/停顿/呼吸/叹息/耳语拖腔/上扬/尾音上扬”等会拖慢节奏的词；绝不出现任何“背景音乐/配乐/BGM/环境音/音效”等非人声描述。",
+          "3) 语速基调一律为“语速自然紧凑”或“语速自然流畅”（开心/俏皮/生气/着急时偏快）。",
+          "以严格 JSON 输出，不要解释、不要代码块，格式：{\"instruction\":\"...\"}"
+        ].join("\n")
+      : [
+          "你是语音合成风格助手。基于角色台词与当前情绪，先在心里确定一个统一的情绪基调，然后据此同时产出两部分，二者情绪必须一致，不得相互矛盾：",
+          wantInstruction ? "1) instruction：一句不超过40字的朗读风格指令，只描述语速/语调/情感状态，不含任何台词原文或引号内容。【硬性禁令】绝不出现“慢/缓慢/偏慢/放慢/放缓”等拖慢语速的字眼，语速一律用“正常/自然/偏快”；也绝不出现“上扬/尾音上扬/语调上扬”等描述。开心俏皮兴奋生气着急偏快，其余自然。" : "",
+          effectiveWantTags ? [
+            "2) tagged：在台词原文中插入情感/拟声标签后的完整文本，一个字都不改台词，只插标签。",
+            `控制类标签（放句首定情绪基调，整段最多1个，选不准可不加）：${AUDIO_CONTROL_TAGS.map((t) => `[${t}]`).join(" ")}`,
+            `富语言标签（在真的发生该动作处点缀，如笑→[giggles]、叹息→[sighing]、倒吸气→[gasp]）：${AUDIO_RICH_TAGS.map((t) => `[${t}]`).join(" ")}`,
+            "只能用上面列出的标签，禁止发明；控制类标签必须和 instruction 的情绪一致（如 instruction 说生气，就用 [angry]，不能用温柔类）。"
+          ].join("\n") : "",
+          "以严格 JSON 输出，不要解释、不要代码块，格式：{\"instruction\":\"...\",\"tagged\":\"...\"}"
+        ].filter(Boolean).join("\n");
     const res = await openai.chat.completions.create({
       model: OPENAI_MODEL,
       enable_thinking: false,
-      max_tokens: 600,
+      max_tokens: isSeedAudio ? 150 : 600,
       messages: [
         { role: "system", content: sys },
         { role: "user", content: `角色名：${charName}\n性格：${(personality || "").slice(0, 100)}\n当前情绪：${mood || "平静"}\n台词：${text}` }
@@ -262,8 +285,12 @@ export async function generateTtsStyle(text, { charName = "", personality = "", 
       parsed = JSON.parse(jsonStr);
     } catch { parsed = null; }
     if (!parsed) return result;
-    if (wantInstruction) result.instruction = sanitizeInstruction(parsed.instruction || "");
-    if (wantTags) result.tagged = sanitizeTaggedText(parsed.tagged || "", text);
+    if (wantInstruction) {
+      result.instruction = isSeedAudio
+        ? sanitizeSeedAudioInstruction(parsed.instruction || "")
+        : sanitizeInstruction(parsed.instruction || "");
+    }
+    if (effectiveWantTags) result.tagged = sanitizeTaggedText(parsed.tagged || "", text);
     return result;
   } catch {
     return result;
@@ -361,4 +388,84 @@ export async function synthesizeSpeechQwenAudio(text, voiceId, lang = "zh", inst
   }
   throw new Error(`QwenAudio TTS: no audio in response. ${JSON.stringify(data).slice(0, 200)}`);
 }
+
+// ── 字节 Seed Audio 1.5（火山方舟 doubao-seed-audio-1-5）：零样本参考音频 + 同步 HTTP 合成 ──
+// 无需预注册音色槽位（0 槽位费），characters.voice_id 直接存参考音频的公网 OSS URL
+export async function cloneVoiceSeedAudio(audioUrl) {
+  if (!ARK_API_KEY) throw new Error("未配置 ARK_API_KEY，无法使用 Seed Audio 1.5");
+  if (!audioUrl || !/^https?:\/\//i.test(audioUrl)) {
+    throw new Error("Seed Audio 1.5 需要公网可访问的参考音频 URL");
+  }
+  return audioUrl;
+}
+
+export async function deleteVoiceSeedAudio() {
+  // 零样本参考音频模式无需远端删除音色
+}
+
+export function buildSeedAudioPrompt(text, lang = "zh", instruction = "") {
+  // 合并换行，避免 Seed Audio 1.5 在换行处插入过长的戏剧性停顿；替换内部双引号防止破坏外层引号边界
+  const cleanText = (text || "")
+    .replace(/\r?\n+/g, " ")
+    .replace(/[“”"]/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  const rawInstr = (instruction || "").trim();
+  const isPhone = /电话音/.test(rawInstr);
+  const styleInstr = sanitizeSeedAudioInstruction(rawInstr.replace(/带?电话音效果?[，,、\s]*/g, ""));
+
+  const scenePrefix = isPhone
+    ? "纯人声通话独白，带真实手机听筒电话音质感，无背景音乐，无环境杂音。"
+    : "纯人声独白，无背景音乐，无环境音。";
+  const langRule = lang === "ja"
+    ? "用自然流利的日语严格逐字朗读以下台词"
+    : "严格逐字朗读以下台词";
+  const stylePart = styleInstr ? `，${styleInstr}` : "";
+
+  return `${scenePrefix}使用 @Audio1 的音色，语速自然流畅、节奏紧凑连贯（贴合参考音频的自然语速，不要拖慢，句间停顿简短干脆，不要刻意拉长停顿或频繁换气）${stylePart}，${langRule}：\n“${cleanText}”`;
+}
+
+export async function synthesizeSpeechSeedAudio(text, voiceId, lang = "zh", instruction = "") {
+  if (!ARK_API_KEY) throw new Error("未配置 ARK_API_KEY，无法调用 Seed Audio 1.5");
+  if (!voiceId || !/^https?:\/\//i.test(voiceId)) {
+    throw new Error("Seed Audio 1.5 参考音频 URL 无效，请重新上传角色音色");
+  }
+  const promptText = buildSeedAudioPrompt(text, lang, instruction);
+  const endpoint = `${ARK_API_URL.replace(/\/+$/, "")}/contents/generations`;
+  const t0 = Date.now();
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${ARK_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      model: SEED_AUDIO_MODEL,
+      content: [
+        { type: "text", text: promptText },
+        { type: "audio_url", audio_url: { url: voiceId }, role: "reference_audio" }
+      ]
+    }),
+    signal: AbortSignal.timeout(90000)
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Seed Audio 1.5 ${res.status}: ${body.slice(0, 300)}`);
+  }
+  const data = await res.json();
+  const requestId = data.id || null;
+  const tempUrl = data.content?.audios?.[0]?.url;
+  if (!tempUrl) {
+    throw new Error(`Seed Audio 1.5: no audio url in response. ${JSON.stringify(data).slice(0, 200)}`);
+  }
+  const durationMs = Number(data.usage?.final_duration_ms || data.usage?.duration_ms || 0);
+  const dlRes = await fetch(tempUrl, { signal: AbortSignal.timeout(30000) });
+  if (!dlRes.ok) throw new Error(`Seed Audio 1.5 音频下载失败: ${dlRes.status}`);
+  const buf = Buffer.from(await dlRes.arrayBuffer());
+  const filename = `tts-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${lang}.wav`;
+  const url = await uploadToOss(buf, filename, "audio/wav");
+  console.log(`[tts][seed-audio-1.5] elapsed=${Date.now() - t0}ms duration=${durationMs}ms id=${requestId || "无"}`);
+  return { url, durationMs, aliyunRequestId: requestId };
+}
+
 

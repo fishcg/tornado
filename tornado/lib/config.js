@@ -36,6 +36,11 @@ export const OSS_BASE_URL = process.env.OSS_BASE_URL || "";
 export const NEWAPI_API_KEY = process.env.NEWAPI_API_KEY || "";
 export const NEWAPI_MODEL = process.env.NEWAPI_MODEL || "grok-4.20-0309";
 
+// 火山方舟（Seed Audio 1.5）
+export const ARK_API_KEY = process.env.ARK_API_KEY || "";
+export const ARK_API_URL = process.env.ARK_API_URL || "https://ark.cn-beijing.volces.com/api/v3";
+export const SEED_AUDIO_MODEL = process.env.SEED_AUDIO_MODEL || "doubao-seed-audio-1-5-261128";
+
 export const openai = new OpenAI({ apiKey: OPENAI_API_KEY, baseURL: OPENAI_API_URL });
 // DeepSeek 官方 API，用于主聊天对话
 export const deepseek = new OpenAI({ apiKey: DEEPSEEK_API_KEY, baseURL: DEEPSEEK_API_URL });

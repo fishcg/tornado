@@ -314,7 +314,7 @@ const CREATE_TABLES = [
     session_id INT NOT NULL,
     rating VARCHAR(8) NOT NULL,
     aliyun_request_id VARCHAR(128),
-    voice_id VARCHAR(128),
+    voice_id VARCHAR(512),
     voice_channel VARCHAR(32),
     audio_url TEXT,
     content MEDIUMTEXT,
@@ -512,14 +512,26 @@ export async function initDb() {
   await ensureColumn(pool, "story_projects", "current_scene", "INT NOT NULL DEFAULT 1");
   await ensureColumn(pool, "story_projects", "story_turn", "INT NOT NULL DEFAULT 0");
   await ensureColumn(pool, "relationship_milestones", "video_url", "TEXT");
-  await ensureColumn(pool, "characters", "voice_id", "VARCHAR(128)");
+  await ensureColumn(pool, "characters", "voice_id", "VARCHAR(512)");
   await ensureColumn(pool, "characters", "tts_enabled", "INT NOT NULL DEFAULT 0");
   await ensureColumn(pool, "characters", "voice_preview_url", "TEXT");
   await ensureColumn(pool, "characters", "voice_channel", "VARCHAR(32) NOT NULL DEFAULT 'qwen'");
   await ensureColumn(pool, "messages", "tts_audio_url", "TEXT");
   await ensureColumn(pool, "messages", "tts_aliyun_request_id", "VARCHAR(128)");
-  await ensureColumn(pool, "messages", "tts_voice_id", "VARCHAR(128)");
+  await ensureColumn(pool, "messages", "tts_voice_id", "VARCHAR(512)");
   await ensureColumn(pool, "messages", "tts_voice_channel", "VARCHAR(32)");
+  // 扩容 voice_id 字段以容纳 Seed Audio 1.5 的参考音频 OSS URL
+  for (const [tbl, col] of [["characters", "voice_id"], ["messages", "tts_voice_id"], ["tts_feedback_logs", "voice_id"]]) {
+    try {
+      const [rows] = await pool.execute(
+        "SELECT CHARACTER_MAXIMUM_LENGTH AS len FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+        [tbl, col]
+      );
+      if (rows[0]?.len && Number(rows[0].len) < 512) {
+        await pool.execute(`ALTER TABLE ${tbl} MODIFY COLUMN ${col} VARCHAR(512)`);
+      }
+    } catch {}
+  }
   await ensureColumn(pool, "call_logs", "voicemail", "TEXT");
   await ensureColumn(pool, "call_logs", "missed", "INT NOT NULL DEFAULT 0");
   await ensureColumn(pool, "call_logs", "voicemail_read", "INT NOT NULL DEFAULT 0");
