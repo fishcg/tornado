@@ -333,48 +333,66 @@ export default function ChatScreen() {
       let acc = "";
       const requestId = `app_${Date.now()}_${Math.random().toString(36).slice(2, 14)}`;
       let handle: { close: () => void } | null = null;
-      handle = await streamChat(sid, text, requestId, (e) => {
-        if (e.type === "text") {
-          if (typingTimerRef.current) { clearTimeout(typingTimerRef.current); typingTimerRef.current = null; }
-          if (typing) setTyping(false);
-          acc += e.text;
-          setMessages((m) => m.map((it) => it.id === tempBot.id ? { ...it, content: acc } : it));
-          // inverted 列表流式增高时保持最新气泡贴底，避免被输入框遮住
-          scrollEnd();
-        } else if (e.type === "done") {
-          setMessages((m) => m.map((it) =>
-            it.id === tempUser.id ? { ...it, id: e.userMsgId } :
-            it.id === tempBot.id ? { ...it, id: e.msgId ?? it.id, pending: false, tts_audio_url: e.ttsAudioUrl ?? it.tts_audio_url } :
-            it
-          ));
-          if (e.ttsAudioUrl && e.msgId && !playedTtsIdsRef.current.has(e.msgId)) {
-            playedTtsIdsRef.current.add(e.msgId);
-            playTts(e.ttsAudioUrl, e.msgId);
+      let retried = false;
+      const startStream = async () => {
+        handle = await streamChat(sid, text, requestId, (e) => {
+          if (e.type === "text") {
+            if (typingTimerRef.current) { clearTimeout(typingTimerRef.current); typingTimerRef.current = null; }
+            if (typing) setTyping(false);
+            acc += e.text;
+            setMessages((m) => m.map((it) => it.id === tempBot.id ? { ...it, content: acc } : it));
+            // inverted 列表流式增高时保持最新气泡贴底，避免被输入框遮住
+            scrollEnd();
+          } else if (e.type === "done") {
+            setMessages((m) => m.map((it) =>
+              it.id === tempUser.id ? { ...it, id: e.userMsgId } :
+              it.id === tempBot.id ? { ...it, id: e.msgId ?? it.id, pending: false, tts_audio_url: e.ttsAudioUrl ?? it.tts_audio_url } :
+              it
+            ));
+            if (e.ttsAudioUrl && e.msgId && !playedTtsIdsRef.current.has(e.msgId)) {
+              playedTtsIdsRef.current.add(e.msgId);
+              playTts(e.ttsAudioUrl, e.msgId);
+            }
+            handle?.close();
+            if (activeStreamRef.current === handle) activeStreamRef.current = null;
+            setSending(false);
+            setTyping(false);
+            if (typingTimerRef.current) { clearTimeout(typingTimerRef.current); typingTimerRef.current = null; }
+            // 半自动：回复完成后拉取回复建议
+            if (semiAutoRef.current) fetchSuggestions();
+          } else if (e.type === "error") {
+            handle?.close();
+            if (activeStreamRef.current === handle) activeStreamRef.current = null;
+            // 同步等语音期间若发生移动端网络抖动/切后台断连（无 HTTP 状态码或 409 处理中），
+            // 自动用相同 requestId 幂等重连一次，尝试取回服务端已生成的结果
+            const isNetDrop = !e.status || e.status === 409;
+            if (!retried && isNetDrop && !acc) {
+              retried = true;
+              setTimeout(() => {
+                startStream().catch((err: any) => {
+                  setMessages((m) => m.map((it) => it.id === tempBot.id ? { ...it, content: `（出错：${err.message}）`, pending: false } : it));
+                  setSending(false);
+                  setTyping(false);
+                });
+              }, 2000);
+              return;
+            }
+            setSending(false);
+            setTyping(false);
+            if (typingTimerRef.current) { clearTimeout(typingTimerRef.current); typingTimerRef.current = null; }
+            if (e.status === 402) {
+              // 小鱼干不足：服务端未存任何消息，移除乐观插入的气泡并引导签到
+              setMessages((m) => m.filter((it) => it.id !== tempUser.id && it.id !== tempBot.id));
+              if (!textOverride) setInput(text);
+              toast("小鱼干不足，去【我的】签到获取", "err");
+            } else {
+              setMessages((m) => m.map((it) => it.id === tempBot.id ? { ...it, content: `（出错：${e.message}）`, pending: false } : it));
+            }
           }
-          handle?.close();
-          if (activeStreamRef.current === handle) activeStreamRef.current = null;
-          setSending(false);
-          setTyping(false);
-          if (typingTimerRef.current) { clearTimeout(typingTimerRef.current); typingTimerRef.current = null; }
-          // 半自动：回复完成后拉取回复建议
-          if (semiAutoRef.current) fetchSuggestions();
-        } else if (e.type === "error") {
-          handle?.close();
-          if (activeStreamRef.current === handle) activeStreamRef.current = null;
-          setSending(false);
-          setTyping(false);
-          if (typingTimerRef.current) { clearTimeout(typingTimerRef.current); typingTimerRef.current = null; }
-          if (e.status === 402) {
-            // 小鱼干不足：服务端未存任何消息，移除乐观插入的气泡并引导签到
-            setMessages((m) => m.filter((it) => it.id !== tempUser.id && it.id !== tempBot.id));
-            if (!textOverride) setInput(text);
-            toast("小鱼干不足，去【我的】签到获取", "err");
-          } else {
-            setMessages((m) => m.map((it) => it.id === tempBot.id ? { ...it, content: `（出错：${e.message}）`, pending: false } : it));
-          }
-        }
-      });
-      activeStreamRef.current = handle;
+        });
+        activeStreamRef.current = handle;
+      };
+      await startStream();
     } catch (err: any) {
       setMessages((m) => m.map((it) => it.id === tempBot.id ? { ...it, content: `（出错：${err.message}）`, pending: false } : it));
       setSending(false);

@@ -3770,12 +3770,14 @@ async function handleRequest(req, res) {
     });
     let sseKeepalive = null;
     if (holdForVoice) {
-      // 同步等语音模式下，LLM + TTS 期间定时发 SSE 注释心跳，防止代理/客户端空闲超时断开
+      // 立即写出首字节把 HTTP 200 响应头刷给客户端/代理，避免移动端因首包长时间无数据报 connection abort
+      try { res.write(": connected\n\n"); } catch {}
+      // 同步等语音模式下，LLM + TTS 期间每 4 秒发一次 SSE 注释心跳保活
       sseKeepalive = setInterval(() => {
         if (!res.writableEnded && !clientDisconnected) {
           try { res.write(": keepalive\n\n"); } catch {}
         }
-      }, 8000);
+      }, 4000);
     }
 
     try {

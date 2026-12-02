@@ -502,25 +502,36 @@ export async function synthesizeSpeechSeedAudio(text, voiceId, lang = "zh", inst
   }
   const promptText = buildSeedAudioPrompt(text, lang, instruction, opts);
   const endpoint = `${ARK_API_URL.replace(/\/+$/, "")}/contents/generations`;
-  const t0 = Date.now();
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${ARK_API_KEY}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      model: SEED_AUDIO_MODEL,
-      content: [
-        { type: "text", text: promptText },
-        { type: "audio_url", audio_url: { url: voiceId }, role: "reference_audio" }
-      ]
-    }),
-    signal: AbortSignal.timeout(90000)
+  const reqBody = JSON.stringify({
+    model: SEED_AUDIO_MODEL,
+    content: [
+      { type: "text", text: promptText },
+      { type: "audio_url", audio_url: { url: voiceId }, role: "reference_audio" }
+    ]
   });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`Seed Audio 1.5 ${res.status}: ${body.slice(0, 300)}`);
+  const t0 = Date.now();
+  let res;
+  let errBody = "";
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ARK_API_KEY}`,
+        "Content-Type": "application/json"
+      },
+      body: reqBody,
+      signal: AbortSignal.timeout(90000)
+    });
+    if (res.ok) break;
+    errBody = await res.text().catch(() => "");
+    // 火山偶发拉取外部 OSS 参考音频失败或 5xx 时，自动重试 1 次
+    const retryable = res.status >= 500 || /could not be read or decoded|audio_url/i.test(errBody);
+    if (attempt < 2 && retryable) {
+      console.warn(`[tts][seed-audio-1.5] attempt ${attempt} failed (${res.status}), retrying in 1s...`);
+      await new Promise((r) => setTimeout(r, 1000));
+      continue;
+    }
+    throw new Error(`Seed Audio 1.5 ${res.status}: ${errBody.slice(0, 300)}`);
   }
   const data = await res.json();
   const requestId = data.id || null;
