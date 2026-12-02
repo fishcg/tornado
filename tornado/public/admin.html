@@ -630,6 +630,13 @@
           </label>
           <label for="ttsTagsToggle">情感/拟声标签：开启后在 Qwen-Audio 渠道的中文台词里插入情感与拟声标签（笑声、叹息等）；关闭后不插标签</label>
         </div>
+        <div class="toggle-wrap">
+          <label class="toggle">
+            <input type="checkbox" id="ttsSyncReplyToggle">
+            <span class="toggle-slider"></span>
+          </label>
+          <label for="ttsSyncReplyToggle">文本语音同步发出：开启后等语音合成完成再将文字与语音一起发出（适合非流式渠道如 Seed Audio 1.5）；关闭后先流式出文字、语音稍后推送</label>
+        </div>
         <button class="btn-sm btn-primary" id="saveGlobalSettingsBtn" style="margin-top:12px">保存</button>
       </div>
       <div class="admin-form">
@@ -969,6 +976,7 @@ async function loadSystem() {
     document.getElementById("ttsChannel").value = settings.tts_channel ?? "cosyvoice";
     document.getElementById("ttsInstructionToggle").checked = settings.tts_instruction_enabled !== "0";
     document.getElementById("ttsTagsToggle").checked = settings.tts_tags_enabled !== "0";
+    document.getElementById("ttsSyncReplyToggle").checked = settings.tts_sync_reply === "1";
     document.getElementById("callMinMessages").value = settings.call_min_messages ?? "20";
     document.getElementById("callIdleMinutes").value = settings.call_idle_minutes ?? "5";
     document.getElementById("callCooldownMinutes").value = settings.call_cooldown_minutes ?? "60";
@@ -995,7 +1003,8 @@ document.getElementById("saveGlobalSettingsBtn").addEventListener("click", async
   const ttsChannel = document.getElementById("ttsChannel").value;
   const ttsInstructionEnabled = document.getElementById("ttsInstructionToggle").checked;
   const ttsTagsEnabled = document.getElementById("ttsTagsToggle").checked;
-  const data = await api("/admin/global-settings", { method: "PATCH", body: JSON.stringify({ chat_image_enabled: enabled, daily_scene_image_limit: limit, affection_interval: affectionInterval, manual_affection_enabled: manualAffectionEnabled, milestone_mode: milestoneMode, milestone_video_duration: milestoneVideoDuration, deepseek_thinking: deepseekThinking, multi_char_awareness: multiCharAwareness, story_mode_enabled: document.getElementById("storyModeToggle").checked, story_branch_interval: Number(document.getElementById("storyBranchInterval").value) || 10, tts_channel: ttsChannel, tts_instruction_enabled: ttsInstructionEnabled, tts_tags_enabled: ttsTagsEnabled }) });
+  const ttsSyncReply = document.getElementById("ttsSyncReplyToggle").checked;
+  const data = await api("/admin/global-settings", { method: "PATCH", body: JSON.stringify({ chat_image_enabled: enabled, daily_scene_image_limit: limit, affection_interval: affectionInterval, manual_affection_enabled: manualAffectionEnabled, milestone_mode: milestoneMode, milestone_video_duration: milestoneVideoDuration, deepseek_thinking: deepseekThinking, multi_char_awareness: multiCharAwareness, story_mode_enabled: document.getElementById("storyModeToggle").checked, story_branch_interval: Number(document.getElementById("storyBranchInterval").value) || 10, tts_channel: ttsChannel, tts_instruction_enabled: ttsInstructionEnabled, tts_tags_enabled: ttsTagsEnabled, tts_sync_reply: ttsSyncReply }) });
   if (data) showMsg("已保存");
 });
 

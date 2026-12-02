@@ -154,7 +154,7 @@ function sanitizeInstruction(s) {
 }
 
 // Seed Audio 1.5 专用 instruction 过滤：在常规防拖慢基础上，额外剔除易触发
-// 拉长停顿/频繁换气/凭空生成 BGM 或环境音效的词
+// 拉长停顿/频繁换气/凭空生成 BGM 或环境音效的词（环境音由独立 ambience 字段受控管理）
 function sanitizeSeedAudioInstruction(s) {
   return sanitizeInstruction(s)
     .replace(/(轻缓|舒缓|悠缓|拉长停顿|长停顿|停顿明显|深呼吸|频繁换气|叹息声?|呼吸感)/g, "")
@@ -163,6 +163,20 @@ function sanitizeSeedAudioInstruction(s) {
     .replace(/^[，,、\s]+|[，,、\s]+$/g, "")
     .slice(0, 36)
     .trim();
+}
+
+function sanitizeSeedAudioAmbience(s) {
+  return (s || "").trim()
+    .replace(/[“”"'\n\r]/g, "")
+    .replace(/^(无|没有|留空|不需要|none|null)$/i, "")
+    .slice(0, 24)
+    .trim();
+}
+
+// 轻量启发式判断当前轮次是否在唱歌/哼唱（用于兜底，确保即便关闭 instruction 开关也能唱）
+export function isSingingContext(userText = "", rawReply = "") {
+  const combined = `${userText || ""}\n${rawReply || ""}`;
+  return /唱(一?首|个?歌|段|句|给我听|一下|起来|完|一遍|两句|几句)|哼唱|清唱|轻轻哼|小声哼|轻唱|哼起|跟着节奏|曲调|旋律|歌词|啦啦啦|哼着/.test(combined);
 }
 
 // 标签文本校验：剔除白名单外标签；去标签后须与原文逐字一致（只插不改）；控制类≤1、富语言≤2
@@ -241,22 +255,36 @@ export async function injectAudioTags(text, { mood = "", personality = "" } = {}
 
 // 一次 LLM 调用同时产出「语速语调指令」与「带情感/拟声标签的台词」，两者基于同一情绪判断，
 // 避免 instruction 与标签各判各的、情绪相反导致音色漂移。
-// channel="seed-audio-1.5" 时走专用提示词：禁标签、严控语速紧凑、禁止提及环境音/配乐/呼吸停顿。
-// 返回 { instruction, tagged }；wantInstruction / wantTags 控制各自是否生成
-export async function generateTtsStyle(text, { charName = "", personality = "", mood = "", wantInstruction = true, wantTags = true, channel = "" } = {}) {
-  const result = { instruction: "", tagged: text };
+// channel="seed-audio-1.5" 时走专用音频导演提示词：
+// - 自动识别普通说话(speak) vs 唱歌/哼唱(sing)
+// - 结合最近上文偶尔补充极轻环境音(ambience)，日常多数情况保持纯人声紧凑朗读
+// - 唱歌时生成带轻柔伴奏曲调的完整 seedPrompt（区分说话段与唱段）
+// 返回 { instruction, tagged, mode, ambience, seedPrompt }
+export async function generateTtsStyle(
+  text,
+  { charName = "", personality = "", mood = "", wantInstruction = true, wantTags = true, channel = "", userText = "", rawReply = "", recentContext = "" } = {}
+) {
+  const result = { instruction: "", tagged: text, mode: "speak", ambience: "", seedPrompt: "" };
   if (!text || !text.trim()) return result;
   const isSeedAudio = channel === "seed-audio-1.5";
   const effectiveWantTags = isSeedAudio ? false : wantTags;
-  if (!wantInstruction && !effectiveWantTags) return result;
+  const singHint = isSeedAudio && isSingingContext(userText, rawReply);
+  if (!wantInstruction && !effectiveWantTags && !singHint) return result;
   try {
     const sys = isSeedAudio
       ? [
-          "你是 Seed Audio 1.5 语音表演风格助手。基于角色台词与当前情绪，生成一句简短的说话语气指令，用于驱动单人纯人声口语对话：",
-          "1) instruction：不超过30字的纯情绪与语气描述（例如“语气轻松带点调侃，语速自然紧凑”或“语气温柔关切，语速自然流畅”），不含任何台词原文或引号。",
-          "2) 【硬性禁令】绝不出现“慢/缓慢/偏慢/放慢/放缓/轻缓/舒缓/拉长/停顿/呼吸/叹息/耳语拖腔/上扬/尾音上扬”等会拖慢节奏的词；绝不出现任何“背景音乐/配乐/BGM/环境音/音效”等非人声描述。",
-          "3) 语速基调一律为“语速自然紧凑”或“语速自然流畅”（开心/俏皮/生气/着急时偏快）。",
-          "以严格 JSON 输出，不要解释、不要代码块，格式：{\"instruction\":\"...\"}"
+          "你是 Seed Audio 1.5 的语音导演。根据最近聊天上文、用户刚说的话、角色回复（含括号动作）及当前情绪，输出音频表演方案（严格 JSON，不要解释/代码块）：",
+          "格式：{\"mode\":\"speak\"|\"sing\",\"instruction\":\"...\",\"ambience\":\"...\",\"seedPrompt\":\"...\"}",
+          "",
+          "字段规则：",
+          "1) mode：若角色回复中实际在唱歌或哼唱（包含唱出的歌词/哼鸣），填 \"sing\"；若只是普通说话或拒绝唱歌，填 \"speak\"。",
+          "2) instruction（mode=speak 时填，不超过30字）：只描述说话情绪与语气（如“语气轻松带点调侃，语速自然紧凑”），不含台词原文。【硬性禁令】绝不出现“慢/缓慢/偏慢/放慢/放缓/轻缓/舒缓/拉长/停顿/呼吸/叹息/上扬/尾音上扬”等拖慢节奏的词，也不写背景音乐或环境音。",
+          "3) ambience（仅 mode=speak 时可选填，≤15字）：【克制使用，大多数日常对话请留空\"\"！】只有当聊天上文或角色动作中明确处于鲜明的具体环境（如下雨、海边、咖啡馆、夜晚街头、列车车厢、厨房做饭、篝火旁、风声、打字办公等），且加一点极轻环境音能明显增强沉浸感时，才填一句简短环境音（如“窗外微弱细雨声”“咖啡馆轻柔环境音”“远处轻柔海浪声”）；普通闲聊一律填 \"\"。",
+          "4) seedPrompt（仅 mode=sing 时填，mode=speak 时留空\"\"）：写一段给 Seed Audio 1.5 的完整中文音频导演提示词：",
+          "   - 必须使用 @Audio1 指定主唱音色；",
+          "   - 若回复前半句是说话、后半句是唱词（或唱完后补了一句说话），必须明确区分哪句是“说话”、哪句是“唱出来”；",
+          "   - 唱段要明确写出“搭配轻柔温暖的木吉他/轻钢琴抒情曲调伴奏（音量轻柔衬托人声），带优美流畅的旋律真正唱出来而不是朗读”（仅当用户明确要求清唱时改为无伴奏纯人声清唱）；",
+          "   - 引号内的台词与歌词必须严格保留待合成台词原文，不要擅自增删或改写词句。"
         ].join("\n")
       : [
           "你是语音合成风格助手。基于角色台词与当前情绪，先在心里确定一个统一的情绪基调，然后据此同时产出两部分，二者情绪必须一致，不得相互矛盾：",
@@ -269,13 +297,24 @@ export async function generateTtsStyle(text, { charName = "", personality = "", 
           ].join("\n") : "",
           "以严格 JSON 输出，不要解释、不要代码块，格式：{\"instruction\":\"...\",\"tagged\":\"...\"}"
         ].filter(Boolean).join("\n");
+    const userContent = isSeedAudio
+      ? [
+          `角色名：${charName}`,
+          `性格：${(personality || "").slice(0, 80)}`,
+          `当前情绪：${mood || "平静"}`,
+          recentContext ? `最近聊天上文：\n${recentContext.slice(0, 320)}` : "",
+          userText ? `用户刚说：${userText.slice(0, 120)}` : "",
+          rawReply ? `角色原始回复（含动作）：${rawReply.slice(0, 260)}` : "",
+          `待合成台词原文：${text}`
+        ].filter(Boolean).join("\n")
+      : `角色名：${charName}\n性格：${(personality || "").slice(0, 100)}\n当前情绪：${mood || "平静"}\n台词：${text}`;
     const res = await openai.chat.completions.create({
       model: OPENAI_MODEL,
       enable_thinking: false,
-      max_tokens: isSeedAudio ? 150 : 600,
+      max_tokens: isSeedAudio ? 350 : 600,
       messages: [
         { role: "system", content: sys },
-        { role: "user", content: `角色名：${charName}\n性格：${(personality || "").slice(0, 100)}\n当前情绪：${mood || "平静"}\n台词：${text}` }
+        { role: "user", content: userContent }
       ]
     });
     const raw = (res.choices?.[0]?.message?.content || "").trim();
@@ -284,15 +323,29 @@ export async function generateTtsStyle(text, { charName = "", personality = "", 
       const jsonStr = raw.replace(/^```(?:json)?/i, "").replace(/```$/,"").trim();
       parsed = JSON.parse(jsonStr);
     } catch { parsed = null; }
-    if (!parsed) return result;
-    if (wantInstruction) {
-      result.instruction = isSeedAudio
-        ? sanitizeSeedAudioInstruction(parsed.instruction || "")
-        : sanitizeInstruction(parsed.instruction || "");
+    if (!parsed) {
+      if (singHint) result.mode = "sing";
+      return result;
     }
+    if (isSeedAudio) {
+      result.mode = parsed.mode === "sing" ? "sing" : "speak";
+      if (wantInstruction && parsed.instruction) {
+        result.instruction = sanitizeSeedAudioInstruction(parsed.instruction);
+      }
+      if (result.mode === "speak" && parsed.ambience) {
+        result.ambience = sanitizeSeedAudioAmbience(parsed.ambience);
+      }
+      if (result.mode === "sing" && typeof parsed.seedPrompt === "string") {
+        const sp = parsed.seedPrompt.trim().slice(0, 600);
+        if (sp && sp.includes("@Audio1")) result.seedPrompt = sp;
+      }
+      return result;
+    }
+    if (wantInstruction) result.instruction = sanitizeInstruction(parsed.instruction || "");
     if (effectiveWantTags) result.tagged = sanitizeTaggedText(parsed.tagged || "", text);
     return result;
   } catch {
+    if (singHint) result.mode = "sing";
     return result;
   }
 }
@@ -403,20 +456,37 @@ export async function deleteVoiceSeedAudio() {
   // 零样本参考音频模式无需远端删除音色
 }
 
-export function buildSeedAudioPrompt(text, lang = "zh", instruction = "") {
+export function buildSeedAudioPrompt(text, lang = "zh", instruction = "", opts = {}) {
   // 合并换行，避免 Seed Audio 1.5 在换行处插入过长的戏剧性停顿；替换内部双引号防止破坏外层引号边界
   const cleanText = (text || "")
     .replace(/\r?\n+/g, " ")
     .replace(/[“”"]/g, "")
     .replace(/\s{2,}/g, " ")
     .trim();
+  const mode = opts?.mode === "sing" ? "sing" : "speak";
+  if (mode === "sing") {
+    if (opts?.seedPrompt && opts.seedPrompt.includes("@Audio1")) {
+      return opts.seedPrompt;
+    }
+    const langSing = lang === "ja" ? "用日语" : "";
+    return `使用 @Audio1 的音色，搭配极轻柔温暖的钢琴或木吉他抒情曲调伴奏（音量轻柔衬托人声），${langSing}温柔真切地唱出以下内容（带优美流畅的旋律，真正唱出来而不是朗读）：\n“${cleanText}”`;
+  }
+
   const rawInstr = (instruction || "").trim();
   const isPhone = /电话音/.test(rawInstr);
   const styleInstr = sanitizeSeedAudioInstruction(rawInstr.replace(/带?电话音效果?[，,、\s]*/g, ""));
+  const ambience = sanitizeSeedAudioAmbience(opts?.ambience || "");
 
-  const scenePrefix = isPhone
-    ? "纯人声通话独白，带真实手机听筒电话音质感，无背景音乐，无环境杂音。"
-    : "纯人声独白，无背景音乐，无环境音。";
+  let scenePrefix;
+  if (isPhone) {
+    scenePrefix = ambience
+      ? `人声通话独白，带真实手机听筒电话音质感，背景隐约带一点极轻的${ambience}（音量远低于人声），无背景音乐。`
+      : "纯人声通话独白，带真实手机听筒电话音质感，无背景音乐，无环境杂音。";
+  } else if (ambience) {
+    scenePrefix = `人声独白为主，背景叠入极轻的${ambience}（音量远低于人声，不喧宾夺主，无额外配乐）。`;
+  } else {
+    scenePrefix = "纯人声独白，无背景音乐，无环境音。";
+  }
   const langRule = lang === "ja"
     ? "用自然流利的日语严格逐字朗读以下台词"
     : "严格逐字朗读以下台词";
@@ -425,12 +495,12 @@ export function buildSeedAudioPrompt(text, lang = "zh", instruction = "") {
   return `${scenePrefix}使用 @Audio1 的音色，语速自然流畅、节奏紧凑连贯（贴合参考音频的自然语速，不要拖慢，句间停顿简短干脆，不要刻意拉长停顿或频繁换气）${stylePart}，${langRule}：\n“${cleanText}”`;
 }
 
-export async function synthesizeSpeechSeedAudio(text, voiceId, lang = "zh", instruction = "") {
+export async function synthesizeSpeechSeedAudio(text, voiceId, lang = "zh", instruction = "", opts = {}) {
   if (!ARK_API_KEY) throw new Error("未配置 ARK_API_KEY，无法调用 Seed Audio 1.5");
   if (!voiceId || !/^https?:\/\//i.test(voiceId)) {
     throw new Error("Seed Audio 1.5 参考音频 URL 无效，请重新上传角色音色");
   }
-  const promptText = buildSeedAudioPrompt(text, lang, instruction);
+  const promptText = buildSeedAudioPrompt(text, lang, instruction, opts);
   const endpoint = `${ARK_API_URL.replace(/\/+$/, "")}/contents/generations`;
   const t0 = Date.now();
   const res = await fetch(endpoint, {
@@ -464,7 +534,7 @@ export async function synthesizeSpeechSeedAudio(text, voiceId, lang = "zh", inst
   const buf = Buffer.from(await dlRes.arrayBuffer());
   const filename = `tts-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${lang}.wav`;
   const url = await uploadToOss(buf, filename, "audio/wav");
-  console.log(`[tts][seed-audio-1.5] elapsed=${Date.now() - t0}ms duration=${durationMs}ms id=${requestId || "无"}`);
+  console.log(`[tts][seed-audio-1.5] mode=${opts?.mode || "speak"} ambience="${opts?.ambience || ""}" elapsed=${Date.now() - t0}ms duration=${durationMs}ms id=${requestId || "无"}`);
   return { url, durationMs, aliyunRequestId: requestId };
 }
 

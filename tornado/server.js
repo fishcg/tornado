@@ -30,6 +30,7 @@ import {
   cloneVoiceQwenAudio, deleteVoiceQwenAudio, synthesizeSpeechQwenAudio,
   QWEN_AUDIO_TTS_FLASH, QWEN_AUDIO_TTS_PLUS,
   cloneVoiceSeedAudio, deleteVoiceSeedAudio, synthesizeSpeechSeedAudio,
+  isSingingContext,
 } from "./lib/voice.js";
 import {
   POINT_DEFAULTS, getConfig as getPointConfig, isEnabled as pointsEnabled,
@@ -858,7 +859,7 @@ function buildSystemPrompt({ soul, memoryContext, previousScene, moodState, rela
   }
   parts.push(
     "",
-    "重要：如果用户在消息中明确要求字数（如'不少于1000字'、'写500字'），必须严格遵守，不得以角色风格为由缩减。",
+    "重要：如果用户在消息中明确要求字数（如'不少于1000字'、'写500字'），必须严格遵守，不得以角色风格为由缩减。如果用户让你唱歌或哼歌，优先即兴唱 2 到 4 句贴合当下氛围的原创或改编短歌词，避免大段照搬知名流行歌曲原歌词。",
     "",
     "# 角色设定",
     soul
@@ -2464,6 +2465,7 @@ async function handleRequest(req, res) {
         tts_channel: await getGlobalSetting("tts_channel", "cosyvoice"),
         tts_instruction_enabled: await getGlobalSetting("tts_instruction_enabled", "1"),
         tts_tags_enabled: await getGlobalSetting("tts_tags_enabled", "1"),
+        tts_sync_reply: await getGlobalSetting("tts_sync_reply", "0"),
         call_min_messages: await getGlobalSetting("call_min_messages", "20"),
         call_idle_minutes: await getGlobalSetting("call_idle_minutes", "5"),
         call_cooldown_minutes: await getGlobalSetting("call_cooldown_minutes", "60"),
@@ -2514,6 +2516,9 @@ async function handleRequest(req, res) {
       if ("tts_tags_enabled" in body) {
         await setGlobalSetting("tts_tags_enabled", body.tts_tags_enabled ? "1" : "0");
       }
+      if ("tts_sync_reply" in body) {
+        await setGlobalSetting("tts_sync_reply", body.tts_sync_reply ? "1" : "0");
+      }
       if ("call_min_messages" in body) {
         await setGlobalSetting("call_min_messages", String(Math.max(1, Number(body.call_min_messages) || 20)));
       }
@@ -2560,6 +2565,7 @@ async function handleRequest(req, res) {
         tts_channel: await getGlobalSetting("tts_channel", "cosyvoice"),
         tts_instruction_enabled: await getGlobalSetting("tts_instruction_enabled", "1"),
         tts_tags_enabled: await getGlobalSetting("tts_tags_enabled", "1"),
+        tts_sync_reply: await getGlobalSetting("tts_sync_reply", "0"),
         call_min_messages: await getGlobalSetting("call_min_messages", "20"),
         call_idle_minutes: await getGlobalSetting("call_idle_minutes", "5"),
         call_cooldown_minutes: await getGlobalSetting("call_cooldown_minutes", "60"),
@@ -3628,11 +3634,17 @@ async function handleRequest(req, res) {
     if (previousRequest) {
       if (previousRequest.status === "completed") {
         const previousReply = previousRequest.assistant_message_id
-          ? await dbGet("SELECT content FROM messages WHERE id = ?", [previousRequest.assistant_message_id])
+          ? await dbGet("SELECT content, tts_audio_url FROM messages WHERE id = ?", [previousRequest.assistant_message_id])
           : null;
         res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*" });
         if (previousReply?.content) res.write(`data: ${JSON.stringify({ text: previousReply.content })}\n\n`);
-        res.write(`data: ${JSON.stringify({ done: true, msg_id: previousRequest.assistant_message_id ? Number(previousRequest.assistant_message_id) : null, user_msg_id: Number(previousRequest.user_message_id), skip_reply: !!previousRequest.skip_reply })}\n\n`);
+        res.write(`data: ${JSON.stringify({
+          done: true,
+          msg_id: previousRequest.assistant_message_id ? Number(previousRequest.assistant_message_id) : null,
+          user_msg_id: Number(previousRequest.user_message_id),
+          skip_reply: !!previousRequest.skip_reply,
+          ...(previousReply?.tts_audio_url ? { tts_audio_url: previousReply.tts_audio_url } : {})
+        })}\n\n`);
         res.end();
         return;
       }
@@ -3738,10 +3750,14 @@ async function handleRequest(req, res) {
       ...recent.map((m) => ({ role: m.role, content: m.content }))
     ];
 
+    const ttsSyncReply = (await getGlobalSetting("tts_sync_reply", "0")) === "1";
+    const holdForVoice = ttsSyncReply && willVoice;
+
     // SSE 流式响应
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
+      "X-Accel-Buffering": "no",
       "Access-Control-Allow-Origin": "*"
     });
     let clientDisconnected = false;
@@ -3752,11 +3768,20 @@ async function handleRequest(req, res) {
         chatAbort.abort();
       }
     });
+    let sseKeepalive = null;
+    if (holdForVoice) {
+      // 同步等语音模式下，LLM + TTS 期间定时发 SSE 注释心跳，防止代理/客户端空闲超时断开
+      sseKeepalive = setInterval(() => {
+        if (!res.writableEnded && !clientDisconnected) {
+          try { res.write(": keepalive\n\n"); } catch {}
+        }
+      }, 8000);
+    }
 
     try {
     let fullReply = "";
     try {
-      console.log(`[chat] 开始 LLM 请求 provider=${ttsSettings.llmProvider}`);
+      console.log(`[chat] 开始 LLM 请求 provider=${ttsSettings.llmProvider} holdForVoice=${holdForVoice}`);
       const { stream, t0 } = await llmChatStream(messages, ttsSettings.llmProvider, chatAbort.signal);
       let firstContent = false;
       for await (const chunk of stream) {
@@ -3772,7 +3797,7 @@ async function handleRequest(req, res) {
             console.log(`[chat] 首包延迟 ${Date.now() - t0}ms`);
           }
           fullReply += text;
-          res.write(`data: ${JSON.stringify({ text })}\n\n`);
+          if (!holdForVoice) res.write(`data: ${JSON.stringify({ text })}\n\n`);
         }
       }
     } catch (err) {
@@ -3852,7 +3877,9 @@ async function handleRequest(req, res) {
       }
     }
 
-    res.write(`data: ${JSON.stringify(donePayload)}\n\n`);
+    if (!holdForVoice) {
+      res.write(`data: ${JSON.stringify(donePayload)}\n\n`);
+    }
 
     if (imgPrompt && imgAllowed) {
       fireImageGeneration(Number(msgId), imgPrompt, sessionId, { silent: imgSilent, previousScene, imageFallbackEnabled: ttsSettings.imageFallbackEnabled, userId, character: char, refund: { amount: imageCost, reason: "refund_image", ref: `msg:${msgId}` } });
@@ -3877,82 +3904,121 @@ async function handleRequest(req, res) {
     maybeGenerateStoryBranch(sessionId, userId, userMsgCount).catch((e) => console.error("[story] 分支生成失败:", e.message));
     updateStreakDays(userId, char?.id).catch(() => {});
     checkAndUnlockAchievements(userId, sessionId, { ...(await getUserSettings(userId)), characterId: char?.id }).catch((e) => console.error("[achievements] 调用失败:", e.message));
-    // 异步 TTS 合成，合成完通过 WS 推送播放
-    console.log(`[tts] 检查条件 ttsEnabled=${ttsSettings.ttsEnabled} voice_id=${ttsChar?.voice_id || "无"}`);
-    if (ttsSettings.ttsEnabled && ttsChar?.voice_id) {
-      (async () => {
-        try {
-          const stripped = cleanText
-            .replace(/[（(][^）)]{0,80}[）)]/g, "")
-            .replace(/[【\[][^\]】]{0,80}[\]】]/g, "")
-            .replace(/\*[^*]{0,80}\*/g, "")
-            .replace(/\s{2,}/g, " ")
-            .trim()
-            .slice(0, 300);
-          if (!stripped) return;
-          const lang = ttsSettings.ttsLang || "zh";
-          let ttsInput = normalizeTtsText(stripped);
-          if (lang === "ja") ttsInput = await translateToJapanese(ttsInput);
-          const ch = ttsChar.voice_channel || "cosyvoice";
-          // instruction 与标签为两个独立开关；标签仅 qwen-audio 中文渠道有效
-          const instructionEnabled = (await getGlobalSetting("tts_instruction_enabled", "1")) === "1";
-          const tagsEnabled = (await getGlobalSetting("tts_tags_enabled", "1")) === "1";
-          const wantTags = tagsEnabled && QWEN_AUDIO_CHANNELS.has(ch) && lang === "zh";
-          // 一次 LLM 调用同时产出 instruction 和标签，保证两者情绪一致，避免音色漂移
-          let instruction = "";
-          if (instructionEnabled || wantTags) {
-            const replyMood = await moodUpdatePromise.catch(() => mood);
-            const style = await generateTtsStyle(ttsInput, {
-              charName: char?.name || "", personality: char?.personality || "", mood: replyMood,
-              wantInstruction: instructionEnabled, wantTags, channel: ch
-            }).catch(() => ({ instruction: "", tagged: ttsInput }));
-            instruction = style.instruction || "";
-            if (wantTags) ttsInput = style.tagged || ttsInput;
+
+    // TTS 合成：syncMode=true 时等待完整音频并随文本一同下发；false 时异步合成通过 WS 推送
+    console.log(`[tts] 检查条件 ttsEnabled=${ttsSettings.ttsEnabled} voice_id=${ttsChar?.voice_id || "无"} sync=${holdForVoice}`);
+    const runChatTts = async (syncMode) => {
+      try {
+        const stripped = cleanText
+          .replace(/[（(][^）)]{0,80}[）)]/g, "")
+          .replace(/[【\[][^\]】]{0,80}[\]】]/g, "")
+          .replace(/\*[^*]{0,80}\*/g, "")
+          .replace(/\s{2,}/g, " ")
+          .trim()
+          .slice(0, 300);
+        if (!stripped) return null;
+        const lang = ttsSettings.ttsLang || "zh";
+        let ttsInput = normalizeTtsText(stripped);
+        if (lang === "ja") ttsInput = await translateToJapanese(ttsInput);
+        const ch = ttsChar.voice_channel || "cosyvoice";
+        // instruction 与标签为两个独立开关；标签仅 qwen-audio 中文渠道有效
+        const instructionEnabled = (await getGlobalSetting("tts_instruction_enabled", "1")) === "1";
+        const tagsEnabled = (await getGlobalSetting("tts_tags_enabled", "1")) === "1";
+        const wantTags = tagsEnabled && QWEN_AUDIO_CHANNELS.has(ch) && lang === "zh";
+        // 一次 LLM 调用同时产出 instruction 和标签，保证两者情绪一致，避免音色漂移；
+        // seed-audio-1.5 时一并结合上文背景与唱歌意图，输出 mode/ambience/seedPrompt
+        let instruction = "";
+        let seedOpts = {};
+        const needStyle = instructionEnabled || wantTags || (ch === "seed-audio-1.5" && isSingingContext(userText, cleanText));
+        if (needStyle) {
+          const replyMood = await moodUpdatePromise.catch(() => mood);
+          const recentContext = ch === "seed-audio-1.5"
+            ? recent.slice(-5, -1).map((m) => `${m.role === "user" ? "用户" : "角色"}：${(m.content || "").slice(0, 70)}`).join("\n")
+            : "";
+          const style = await generateTtsStyle(ttsInput, {
+            charName: char?.name || "",
+            personality: char?.personality || "",
+            mood: replyMood,
+            wantInstruction: instructionEnabled,
+            wantTags,
+            channel: ch,
+            userText,
+            rawReply: cleanText,
+            recentContext
+          }).catch(() => ({ instruction: "", tagged: ttsInput, mode: "speak", ambience: "", seedPrompt: "" }));
+          instruction = style.instruction || "";
+          if (wantTags) ttsInput = style.tagged || ttsInput;
+          if (ch === "seed-audio-1.5") {
+            seedOpts = { mode: style.mode || "speak", ambience: style.ambience || "", seedPrompt: style.seedPrompt || "" };
           }
-          // 客户端声明不支持流式 PCM（如 RN App）时不推 chunk，直接等最终音频
-          const allowStreamTts = req.headers["x-stream-tts"] !== "0";
-          console.log(`[tts] 开始合成 lang=${lang} ch=${ch} chars=${ttsInput.length} instruction="${instruction}"`);
-          console.log(`[tts] 合成文本 >>>\n${ttsInput}\n<<<`);
-          let audioUrl;
-          let aliyunRequestId = null;
-          if (ch === "cosyvoice" && allowStreamTts) {
-            // 流式：边合成边推 PCM chunk
-            pushToUser(userId, { tts_stream_start: true, msg_id: Number(msgId) });
-            const result = await synthesizeSpeechCosyVoice(
-              ttsInput, ttsChar.voice_id, lang, instruction,
-              (chunk) => pushToUser(userId, { tts_chunk: true, msg_id: Number(msgId), data: chunk.toString("base64") })
-            );
-            audioUrl = result.url;
-            aliyunRequestId = result.aliyunRequestId || null;
-            await dbRun(
-              "UPDATE messages SET tts_audio_url = ?, tts_aliyun_request_id = ?, tts_voice_id = ?, tts_voice_channel = ? WHERE id = ?",
-              [audioUrl, aliyunRequestId, ttsChar.voice_id, ch, msgId]
-            );
-            pushToUser(userId, { tts_stream_end: true, msg_id: Number(msgId), audio_url: audioUrl });
-          } else {
-            // 非流式：cosyvoice 不传 onChunk 回调即等最终 wav；qwen-audio 走 HTTP
-            const result = await pickSynthFn(ch)(ttsInput, ttsChar.voice_id, lang, instruction);
-            audioUrl = result.url;
-            aliyunRequestId = result.aliyunRequestId || null;
-            await dbRun(
-              "UPDATE messages SET tts_audio_url = ?, tts_aliyun_request_id = ?, tts_voice_id = ?, tts_voice_channel = ? WHERE id = ?",
-              [audioUrl, aliyunRequestId, ttsChar.voice_id, ch, msgId]
-            );
+        }
+        // 客户端声明不支持流式 PCM（如 RN App）或同步等语音模式时，不推 chunk，直接等最终音频
+        const allowStreamTts = !syncMode && req.headers["x-stream-tts"] !== "0";
+        console.log(`[tts] 开始合成 lang=${lang} ch=${ch} sync=${syncMode} mode=${seedOpts.mode || "speak"} ambience="${seedOpts.ambience || ""}" chars=${ttsInput.length} instruction="${instruction}"`);
+        console.log(`[tts] 合成文本 >>>\n${ttsInput}\n<<<`);
+        let audioUrl;
+        let aliyunRequestId = null;
+        if (ch === "cosyvoice" && allowStreamTts) {
+          // 流式：边合成边推 PCM chunk
+          pushToUser(userId, { tts_stream_start: true, msg_id: Number(msgId) });
+          const result = await synthesizeSpeechCosyVoice(
+            ttsInput, ttsChar.voice_id, lang, instruction,
+            (chunk) => pushToUser(userId, { tts_chunk: true, msg_id: Number(msgId), data: chunk.toString("base64") })
+          );
+          audioUrl = result.url;
+          aliyunRequestId = result.aliyunRequestId || null;
+          await dbRun(
+            "UPDATE messages SET tts_audio_url = ?, tts_aliyun_request_id = ?, tts_voice_id = ?, tts_voice_channel = ? WHERE id = ?",
+            [audioUrl, aliyunRequestId, ttsChar.voice_id, ch, msgId]
+          );
+          pushToUser(userId, { tts_stream_end: true, msg_id: Number(msgId), audio_url: audioUrl });
+        } else {
+          // 非流式：cosyvoice 不传 onChunk 回调即等最终 wav；qwen-audio / seed-audio-1.5 走 HTTP
+          const result = await pickSynthFn(ch)(ttsInput, ttsChar.voice_id, lang, instruction, seedOpts);
+          audioUrl = result.url;
+          aliyunRequestId = result.aliyunRequestId || null;
+          await dbRun(
+            "UPDATE messages SET tts_audio_url = ?, tts_aliyun_request_id = ?, tts_voice_id = ?, tts_voice_channel = ? WHERE id = ?",
+            [audioUrl, aliyunRequestId, ttsChar.voice_id, ch, msgId]
+          );
+          if (!syncMode) {
             pushToUser(userId, { tts: true, msg_id: Number(msgId), audio_url: audioUrl });
           }
-          console.log(`[tts] 合成完成 aliyun_request_id=${aliyunRequestId || "无"} url=${audioUrl}`);
-        } catch (err) {
-          console.error("[tts] 合成失败:", err.message);
         }
-      })();
-    }
+        console.log(`[tts] 合成完成 aliyun_request_id=${aliyunRequestId || "无"} url=${audioUrl}`);
+        return audioUrl || null;
+      } catch (err) {
+        console.error("[tts] 合成失败:", err.message);
+        return null;
+      }
+    };
 
-    res.end();
+    if (holdForVoice) {
+      const syncAudioUrl = await runChatTts(true);
+      if (syncAudioUrl) donePayload.tts_audio_url = syncAudioUrl;
+      if (!clientDisconnected && !res.writableEnded) {
+        if (cleanText) res.write(`data: ${JSON.stringify({ text: cleanText })}\n\n`);
+        res.write(`data: ${JSON.stringify(donePayload)}\n\n`);
+      }
+      if (!res.writableEnded) res.end();
+      // 兼容尚未升级的旧版客户端（未读 done.tts_audio_url）：文字发出后立即补推 WS tts；
+      // Web 端 attachTtsPlayer 与新版 App 均有去重，不会重复播放
+      if (syncAudioUrl) {
+        setTimeout(() => pushToUser(userId, { tts: true, msg_id: Number(msgId), audio_url: syncAudioUrl }), 50);
+      }
+    } else {
+      if (ttsSettings.ttsEnabled && ttsChar?.voice_id) {
+        runChatTts(false);
+      }
+      if (!res.writableEnded) res.end();
+    }
     } catch (sseErr) {
       console.error("[chat] SSE 处理异常:", sseErr.message);
       await dbRun("UPDATE chat_requests SET status = 'failed', error_message = ?, updated_at = ? WHERE user_id = ? AND request_id = ? AND status = 'processing'", [String(sseErr.message).slice(0, 500), nowIso(), userId, requestKey]).catch(() => {});
       try { res.write(`data: ${JSON.stringify({ error: sseErr.message })}\n\n`); } catch {}
       try { res.end(); } catch {}
+    } finally {
+      if (sseKeepalive) clearInterval(sseKeepalive);
     }
     return;
   }

@@ -139,6 +139,7 @@ export default function ChatScreen() {
   const [semiAutoMode, setSemiAutoMode] = useState(false);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const semiAutoRef = useRef(false);
+  const playedTtsIdsRef = useRef<Set<number>>(new Set());
   const [menuOpen, setMenuOpen] = useState(false);
   const [ingesting, setIngesting] = useState(false);
   const [avatarsOpen, setAvatarsOpen] = useState(false);
@@ -274,7 +275,10 @@ export default function ChatScreen() {
       }
       if (p.proactive && p.text) setProactiveBanner(p.text);
       if ((p.tts || p.tts_stream_end) && p.audio_url) {
-        playTts(p.audio_url, p.msg_id);
+        if (!p.msg_id || !playedTtsIdsRef.current.has(p.msg_id)) {
+          if (p.msg_id) playedTtsIdsRef.current.add(p.msg_id);
+          playTts(p.audio_url, p.msg_id);
+        }
         setMessages((m) => m.map((it) => it.id === p.msg_id ? { ...it, tts_audio_url: p.audio_url } : it));
       }
       if (p.image_ready && p.msg_id && p.url) {
@@ -340,9 +344,13 @@ export default function ChatScreen() {
         } else if (e.type === "done") {
           setMessages((m) => m.map((it) =>
             it.id === tempUser.id ? { ...it, id: e.userMsgId } :
-            it.id === tempBot.id ? { ...it, id: e.msgId ?? it.id, pending: false } :
+            it.id === tempBot.id ? { ...it, id: e.msgId ?? it.id, pending: false, tts_audio_url: e.ttsAudioUrl ?? it.tts_audio_url } :
             it
           ));
+          if (e.ttsAudioUrl && e.msgId && !playedTtsIdsRef.current.has(e.msgId)) {
+            playedTtsIdsRef.current.add(e.msgId);
+            playTts(e.ttsAudioUrl, e.msgId);
+          }
           handle?.close();
           if (activeStreamRef.current === handle) activeStreamRef.current = null;
           setSending(false);

@@ -1032,6 +1032,9 @@ async function doStream(sessionId, text, replyBubble, requestId, signal) {
             wrap.appendChild(regenBtn);
             addDelBtn(wrap, payload.msg_id);
           }
+          if (payload.tts_audio_url) {
+            attachTtsPlayer(payload.msg_id, payload.tts_audio_url, true, wrap);
+          }
         }
         if (payload.user_msg_id) {
           const userWraps = [...messages.querySelectorAll(".bubble-wrap.user:not([data-msg-id])")];

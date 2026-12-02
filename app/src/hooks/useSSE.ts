@@ -3,7 +3,7 @@ import { baseUrl, clientHeaders, loadToken } from "@/api/client";
 
 export type ChatStreamEvent =
   | { type: "text"; text: string }
-  | { type: "done"; msgId: number | null; userMsgId: number }
+  | { type: "done"; msgId: number | null; userMsgId: number; ttsAudioUrl?: string | null }
   | { type: "error"; message: string; status?: number };
 
 export type ChatStreamHandle = { close: () => void };
@@ -33,7 +33,7 @@ export async function streamChat(
     try {
       const payload = JSON.parse(e.data);
       if (payload.error) onEvent({ type: "error", message: String(payload.error) });
-      else if (payload.done) onEvent({ type: "done", msgId: payload.msg_id ?? null, userMsgId: payload.user_msg_id });
+      else if (payload.done) onEvent({ type: "done", msgId: payload.msg_id ?? null, userMsgId: payload.user_msg_id, ttsAudioUrl: payload.tts_audio_url ?? null });
       else if (payload.text) onEvent({ type: "text", text: String(payload.text) });
     } catch {}
   });
