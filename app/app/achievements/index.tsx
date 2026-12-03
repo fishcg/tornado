@@ -4,6 +4,7 @@ import {
   ActivityIndicator, FlatList, Image, Pressable, RefreshControl, StyleSheet, Text, View,
 } from "react-native";
 import { api } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
 import PageHeader from "@/components/PageHeader";
 
 type Achievement = {
@@ -52,7 +53,7 @@ export default function Achievements() {
         renderItem={({ item }) => (
           <Pressable style={s.row} onPress={() => router.push(`/achievements/${item.id}`)}>
             {item.selfie_url
-              ? <Image source={{ uri: item.selfie_url }} style={s.thumb} />
+              ? <CachedImage source={{ uri: item.selfie_url }} style={s.thumb} />
               : <View style={[s.thumb, s.thumbStub]}><Text style={{ color: "#666", fontSize: 18 }}>🏅</Text></View>}
             <View style={{ flex: 1 }}>
               <Text style={s.name}>{item.name}</Text>

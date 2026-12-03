@@ -6,6 +6,7 @@ import Svg, { Path } from "react-native-svg";
 import { createAudioPlayer, setAudioModeAsync } from "expo-audio";
 import type { AudioPlayer } from "expo-audio";
 import { api } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
 
 const RING_URL = "https://acgay.oss-cn-hangzhou.aliyuncs.com/tornado/audio/ring2.mp3";
 
@@ -200,7 +201,7 @@ export default function IncomingCall({ visible, data, onClose }: Props) {
                 elevation: 10,
               }]}>
                 {data.char_avatar
-                  ? <Image source={{ uri: data.char_avatar }} style={s.avatarImg} />
+                  ? <CachedImage source={{ uri: data.char_avatar }} style={s.avatarImg} />
                   : <Text style={s.avatarText}>{initial}</Text>}
               </Animated.View>
             </View>

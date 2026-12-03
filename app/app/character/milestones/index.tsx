@@ -4,6 +4,7 @@ import {
   ActivityIndicator, FlatList, Image, Pressable, RefreshControl, StyleSheet, Text, View,
 } from "react-native";
 import { api } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
 import PageHeader from "@/components/PageHeader";
 
 type Milestone = {
@@ -46,7 +47,7 @@ export default function CharacterMilestones() {
         renderItem={({ item }) => (
           <Pressable style={s.row} onPress={() => router.push(`/character/milestones/${item.id}`)}>
             {item.comic_url_1 ? (
-              <Image source={{ uri: item.comic_url_1 }} style={s.thumb} />
+              <CachedImage source={{ uri: item.comic_url_1 }} style={s.thumb} />
             ) : (
               <View style={[s.thumb, s.thumbStub]}><Text style={{ fontSize: 22 }}>💫</Text></View>
             )}

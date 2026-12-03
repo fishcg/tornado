@@ -26,6 +26,8 @@ import {
 import { useUi } from "@/store/ui";
 import { useAvatars } from "@/store/avatars";
 import { useAuth } from "@/store/auth";
+import { CachedImage, useCachedImageUri } from "@/components/CachedImage";
+import { getCachedImageUriSync, invalidateCachedImage, prefetchImages } from "@/cache/imageCache";
 
 async function copyToClipboard(text: string): Promise<boolean> {
   try {
@@ -163,6 +165,17 @@ export default function ChatScreen() {
   const [imgPosting, setImgPosting] = useState(false);
   const [scenePending, setScenePending] = useState<number | null>(null);
   const [chatBg, setChatBg] = useState<string | null>(null);
+  const chatBgRef = useRef<string | null>(null);
+  const updateChatBg = useCallback((nextUrl: string | null) => {
+    const prev = chatBgRef.current;
+    if (prev && nextUrl && prev !== nextUrl) {
+      // 聊天生成的新图取代旧背景时，顺手释放上一张旧聊天图的磁盘缓存（只保留最后一张）
+      invalidateCachedImage(prev).catch(() => {});
+    }
+    chatBgRef.current = nextUrl;
+    setChatBg(nextUrl);
+    if (nextUrl) prefetchImages([nextUrl]);
+  }, []);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [collapseAction, setCollapseAction] = useState(false);
   const chatBgOpacity = useUi((u) => u.chatBgOpacity);
@@ -226,9 +239,9 @@ export default function ChatScreen() {
       const items = normalize(rawItems);
       setMessages(items);
       setHasMore(Array.isArray(page) ? false : !!page?.hasMore);
-      // 取最近一条带图的消息作为背景
+      // 仅缓存最后一张聊天图（用于聊天背景），更早的历史聊天图不占本地缓存
       const lastImg = [...items].reverse().find((m) => m.image_url);
-      if (lastImg?.image_url) setChatBg(lastImg.image_url);
+      if (lastImg?.image_url) updateChatBg(lastImg.image_url);
       if (char) {
         charNameRef.current = char.name;
         setCharacter({ id: char.id, name: char.name, affection: (char as any).affection ?? 10 });
@@ -407,7 +420,7 @@ export default function ChatScreen() {
             ? m.map((it) => it.id === p.msg_id ? { ...it, image_url: fullUrl } : it)
             : [...m, { id: p.msg_id, role: "assistant", content: "", image_url: fullUrl }]
         );
-        setChatBg(fullUrl);
+        updateChatBg(fullUrl);
         setScenePending((cur) => (cur === p.msg_id ? null : cur));
         setTimeout(scrollEnd, 50);
       }
@@ -902,7 +915,7 @@ export default function ChatScreen() {
 
       <View style={s.listWrap}>
         {chatBg ? (
-          <Image source={{ uri: chatBg }} style={[s.bgImage, { opacity: chatBgOpacity }]} blurRadius={Math.max(0, 3 * (1 - chatBgOpacity))} resizeMode="cover" />
+          <CachedImage source={{ uri: chatBg }} style={[s.bgImage, { opacity: chatBgOpacity }]} blurRadius={Math.max(0, 3 * (1 - chatBgOpacity))} resizeMode="cover" />
         ) : null}
         {chatBg ? <View style={[s.bgDim, { opacity: 1 - chatBgOpacity * 0.6 }]} pointerEvents="none" /> : null}
         <FlatList
@@ -1021,10 +1034,14 @@ function Lightbox({ url, onClose }: { url: string; onClose: () => void }) {
     try {
       const perm = await MediaLibrary.requestPermissionsAsync();
       if (!perm.granted) { toast("需要相册权限", "err"); return; }
-      const filename = `tornado-${Date.now()}.jpg`;
-      const tmp = `${FileSystem.cacheDirectory}${filename}`;
-      const res = await FileSystem.downloadAsync(url, tmp);
-      await MediaLibrary.saveToLibraryAsync(res.uri);
+      let localUri = getCachedImageUriSync(url);
+      if (!localUri || !localUri.startsWith("file:")) {
+        const filename = `tornado-${Date.now()}.jpg`;
+        const tmp = `${FileSystem.cacheDirectory}${filename}`;
+        const res = await FileSystem.downloadAsync(url, tmp);
+        localUri = res.uri;
+      }
+      await MediaLibrary.saveToLibraryAsync(localUri);
       toast("已保存到相册");
     } catch (e: any) {
       toast(e.message || "保存失败", "err");
@@ -1034,7 +1051,7 @@ function Lightbox({ url, onClose }: { url: string; onClose: () => void }) {
     <Pressable style={s.lightboxBg} onPress={onClose} onLongPress={() => {
       actionSheet("操作", [{ label: "保存到相册", onPress: save }]);
     }} delayLongPress={500}>
-      <Image source={{ uri: url }} style={s.lightboxImg} resizeMode="contain" />
+      <CachedImage source={{ uri: url }} cachePolicy="read-only" style={s.lightboxImg} resizeMode="contain" />
     </Pressable>
   );
 }
@@ -1049,17 +1066,22 @@ function MenuItem({ icon, label, onPress, disabled, activeColor }: { icon: React
 }
 
 function BubbleImage({ url }: { url: string }) {
+  // 气泡里的聊天图只读已有缓存（最后一张已被 chatBg 落盘），其他历史聊天图不写入磁盘缓存
+  const { uri } = useCachedImageUri(url, "read-only");
   const [ratio, setRatio] = useState<number>(1);
   useEffect(() => {
+    const target = uri || url;
+    if (!target) return;
     let cancelled = false;
-    Image.getSize(url, (w, h) => {
+    Image.getSize(target, (w, h) => {
       if (!cancelled && w > 0 && h > 0) setRatio(w / h);
     }, () => {});
     return () => { cancelled = true; };
-  }, [url]);
+  }, [uri, url]);
   return (
-    <Image
+    <CachedImage
       source={{ uri: url }}
+      cachePolicy="read-only"
       style={{ width: BUBBLE_IMG_W, height: BUBBLE_IMG_W / ratio, borderRadius: 8, marginBottom: 4 }}
       resizeMode="contain"
     />
@@ -1135,7 +1157,7 @@ function Bubble({
         {/* 头像图片：静态容器，永不随播放状态改变结构/层级，避免远程图被重载闪烁 */}
         <View style={[s.avatar, isUser && s.avatarUser]}>
           {showAvatar
-            ? <Image source={{ uri: avatarUri! }} style={s.avatarImg} />
+            ? <CachedImage source={{ uri: avatarUri! }} style={s.avatarImg} />
             : <Text style={s.avatarText}>{initial}</Text>}
         </View>
         {/* 播放高亮：绝对定位覆盖层，作为后置兄弟节点，不影响上面图片节点的索引 */}

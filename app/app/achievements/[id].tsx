@@ -5,6 +5,7 @@ import {
 } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
 import { api } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
 import PageHeader from "@/components/PageHeader";
 
 type Achievement = {
@@ -108,7 +109,7 @@ function FramedImage({ url, themeColor, themeGlow }: { url: string; themeColor: 
       shadowRadius: 18,
       elevation: 10,
     }]}>
-      <Image source={{ uri: url }} style={s.image} resizeMode="cover" />
+      <CachedImage source={{ uri: url }} style={s.image} resizeMode="cover" />
       <Animated.View
         pointerEvents="none"
         style={[s.sweepWrap, { transform: [{ translateX: translate }, { skewX: "-20deg" }] }]}

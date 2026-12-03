@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api, clearToken, loadToken, saveToken } from "@/api/client";
+import { prefetchImages } from "@/cache/imageCache";
 
 type AuthState = {
   ready: boolean;
@@ -24,6 +25,7 @@ export const useAuth = create<AuthState>((set) => ({
     if (!token) { set({ ready: true, signedIn: false }); return; }
     try {
       const me = await api<{ username: string; avatar_url?: string | null }>("GET", "/auth/me");
+      if (me.avatar_url) prefetchImages([me.avatar_url]);
       set({ ready: true, signedIn: true, username: me.username, avatarUrl: me.avatar_url || null });
     } catch {
       await clearToken();
@@ -40,6 +42,7 @@ export const useAuth = create<AuthState>((set) => ({
     // 登录后补拉头像
     try {
       const me = await api<{ avatar_url?: string | null }>("GET", "/auth/me");
+      if (me.avatar_url) prefetchImages([me.avatar_url]);
       set({ avatarUrl: me.avatar_url || null });
     } catch {}
   },

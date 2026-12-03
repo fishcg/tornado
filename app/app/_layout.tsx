@@ -6,7 +6,9 @@ import { SafeAreaProvider } from "react-native-safe-area-context";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { useAuth } from "@/store/auth";
+import { useAvatars } from "@/store/avatars";
 import { useUi } from "@/store/ui";
+import { hydrateImageCache } from "@/cache/imageCache";
 import { setupNotifications, ensureNotificationPermission, addNotificationResponseListener } from "@/notify";
 import { registerNotifeeBootHandlers, subscribeNotifeeEvents } from "@/notify/notifee";
 import { useGlobalNotifier, checkPendingIncomingCall } from "@/hooks/useGlobalNotifier";
@@ -24,6 +26,7 @@ registerNotifeeBootHandlers();
 export default function RootLayout() {
   const { ready, signedIn, hydrate } = useAuth();
   const hydrateUi = useUi((s) => s.hydrate);
+  const hydrateAvatars = useAvatars((s) => s.hydrate);
   const segments = useSegments();
   const router = useRouter();
 
@@ -36,7 +39,11 @@ export default function RootLayout() {
     RNStatusBar.setBarStyle("light-content", true);
   }, []);
 
-  useEffect(() => { hydrate(); hydrateUi(); }, [hydrate, hydrateUi]);
+  useEffect(() => {
+    hydrateImageCache().finally(() => { hydrateAvatars(); });
+    hydrate();
+    hydrateUi();
+  }, [hydrate, hydrateUi, hydrateAvatars]);
 
   // 初始化通知 + 申请权限 + 监听点通知与 Notifee 全屏来电/接听按钮（Expo Go 下静默降级）
   useEffect(() => {

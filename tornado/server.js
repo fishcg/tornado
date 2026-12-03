@@ -3368,7 +3368,7 @@ async function handleRequest(req, res) {
     }
     const ext = path.extname(filePath).toLowerCase();
     const mimeMap = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp" };
-    res.writeHead(200, { "Content-Type": mimeMap[ext] || "application/octet-stream", "Cache-Control": "public, max-age=86400" });
+    res.writeHead(200, { "Content-Type": mimeMap[ext] || "application/octet-stream", "Cache-Control": "public, max-age=31536000, immutable" });
     fs.createReadStream(filePath).pipe(res);
     return;
   }
@@ -4729,10 +4729,29 @@ const PROACTIVE_ACTIVE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 setInterval(async () => {
   const sessions = await listAllActiveSessions();
+  // 按最后发言时间倒序：每个用户只考虑其「当前激活角色」最近活跃的那一个会话
+  sessions.sort((a, b) => new Date(b.last_user_at || 0).getTime() - new Date(a.last_user_at || 0).getTime());
   const now = Date.now();
   const nowHHMM = new Date().toTimeString().slice(0, 5); // "HH:MM"
+  const activeCharCache = new Map();
+  const seenActiveCharUsers = new Set();
   for (const session of sessions) {
     if (!session.last_user_at) continue;
+    const sessionUserId = session.user_id ?? null;
+    if (!sessionUserId) continue;
+    // 仅允许当前被激活的角色发送主动消息
+    let activeChar = activeCharCache.get(sessionUserId);
+    if (activeChar === undefined) {
+      activeChar = await getActiveCharacter(sessionUserId).catch(() => null);
+      activeCharCache.set(sessionUserId, activeChar || null);
+    }
+    if (!activeChar) continue;
+    const boundChar = await getSessionCharacter(session, sessionUserId);
+    if (!boundChar || Number(boundChar.id) !== Number(activeChar.id)) continue;
+    // 同一用户的当前激活角色只看其最近聊过的那一个会话，避免旧会话重复发消息
+    if (seenActiveCharUsers.has(sessionUserId)) continue;
+    seenActiveCharUsers.add(sessionUserId);
+
     const idleMs = now - new Date(session.last_user_at).getTime();
     if (idleMs > PROACTIVE_ACTIVE_WINDOW_MS) continue;
     const sessionIdleMs = session.proactive_idle_minutes
@@ -4748,8 +4767,6 @@ setInterval(async () => {
         : nowHHMM >= session.dnd_start || nowHHMM < session.dnd_end;
       if (inDnd) continue;
     }
-    const sessionUserId = session.user_id ?? null;
-    if (!sessionUserId) continue;
     // 主动消息扣费（§9.4）：余额不足时跳过该次主动消息（不发送、不扣、不报错）
     const proactiveCost = await getPointConfig("cost_chat");
     if (await pointsEnabled() && sessionUserId) {
@@ -4759,14 +4776,13 @@ setInterval(async () => {
         continue;
       }
     }
-    console.log(`主动发消息 [session ${session.id}]，已空闲 ${Math.round(idleMs / 60000)} 分钟`);
+    console.log(`主动发消息 [session ${session.id}] char=${boundChar.name}，已空闲 ${Math.round(idleMs / 60000)} 分钟`);
     // 记录本次主动发消息时间，防止用户未回复时重复触发
     await dbRun("UPDATE sessions SET last_proactive_at = ? WHERE id = ?", [nowIso(), session.id]);
     const text = await generateProactiveMessage(session.id, sessionUserId).catch(() => null);
     if (!text) continue;
     const { cleanText, prompt: imgPrompt } = extractImageTag(text);
-    const boundChar = await getSessionCharacter(session, sessionUserId);
-    const charName = boundChar?.name || await getCharacterName(sessionUserId);
+    const charName = boundChar.name || await getCharacterName(sessionUserId);
     const msgId = await appendMessage(session.id, "assistant", cleanText, charName, sessionUserId);
     // 主动消息落库成功 → 扣聊天费
     await spendPoints(sessionUserId, proactiveCost, "chat", `proactive:${session.id}`);
@@ -4894,7 +4910,7 @@ setInterval(async () => {
     }
 
     const char = await getSessionCharacter(session, userId);
-    if (!char) continue;
+    if (!char || !char.is_active) continue;
 
     if (!lastUserAt) continue;
 

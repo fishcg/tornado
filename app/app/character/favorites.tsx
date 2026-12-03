@@ -4,6 +4,7 @@ import {
   ActivityIndicator, FlatList, Image, Pressable, RefreshControl, StyleSheet, Text, View,
 } from "react-native";
 import { api, baseUrl } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
 import PageHeader from "@/components/PageHeader";
 import { confirm, toast, hapticLight } from "@/components/Ui";
 import { playTts, stopTts, TtsPlayerHost, useTtsPlayingId } from "@/audio/tts";
@@ -97,7 +98,7 @@ export default function Favorites() {
                   </Pressable>
                 ) : null}
               </View>
-              {item.image_url ? <Image source={{ uri: item.image_url }} style={s.thumb} /> : null}
+              {item.image_url ? <CachedImage source={{ uri: item.image_url }} cachePolicy="read-only" style={s.thumb} /> : null}
               {item.content ? <Text style={s.text}>{item.content}</Text> : null}
               <View style={s.metaRow}>
                 <Text style={s.meta}>{item.title}</Text>

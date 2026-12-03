@@ -3,6 +3,7 @@ import {
   Animated, Easing, Image, Modal, Pressable, StyleSheet, Text, View,
 } from "react-native";
 import { api } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
 
 type AchievementData = {
   achievement?: { id: number; name: string; type: string; threshold: number };
@@ -140,7 +141,7 @@ function AchievementModal({ data, onClose }: { data: AchievementData; onClose: (
             ]}
           >
             {data.selfie_url ? (
-              <Image source={{ uri: data.selfie_url }} style={s.selfie} resizeMode="cover" />
+              <CachedImage source={{ uri: data.selfie_url }} style={s.selfie} resizeMode="cover" />
             ) : (
               <View style={[s.selfiePlaceholder, { backgroundColor: theme.color + "22" }]}>
                 <Text style={{ fontSize: 48 }}>{theme.icon}</Text>

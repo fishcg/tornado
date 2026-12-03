@@ -4,6 +4,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { api } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
 import { IconBack } from "@/components/Icons";
 import { moodInfo } from "@/constants/mood";
 import { confirm, toast } from "@/components/Ui";
@@ -167,7 +168,7 @@ export default function AvatarsModal({
                   >
                     <View style={s.cellImgWrap}>
                       {url
-                        ? <Image source={{ uri: url }} style={s.cellImg} />
+                        ? <CachedImage source={{ uri: url }} style={s.cellImg} />
                         : <Text style={s.cellEmpty}>未生成</Text>}
                       {busy ? (
                         <View style={s.cellMask}><ActivityIndicator color="#fff" /></View>

@@ -4,6 +4,7 @@ import {
   ActivityIndicator, FlatList, Image, RefreshControl, StyleSheet, Text, View,
 } from "react-native";
 import { api } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
 import { moodInfo } from "@/constants/mood";
 import PageHeader from "@/components/PageHeader";
 import { useAvatars } from "@/store/avatars";
@@ -80,7 +81,7 @@ export default function CharacterAffection() {
             <View style={s.row}>
               <View style={[s.moodChip, { borderColor: m.color }]}>
                 {avatar
-                  ? <Image source={{ uri: avatar }} style={s.moodChipImg} />
+                  ? <CachedImage source={{ uri: avatar }} style={s.moodChipImg} />
                   : <Text style={s.moodEmoji}>{m.emoji}</Text>}
               </View>
               <Text style={[s.delta, { color: dColor }]}>{sign}{item.delta}</Text>

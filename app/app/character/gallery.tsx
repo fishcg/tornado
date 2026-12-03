@@ -7,6 +7,7 @@ import {
 import * as MediaLibrary from "expo-media-library";
 import * as FileSystem from "expo-file-system/legacy";
 import { api } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
 import PageHeader from "@/components/PageHeader";
 import { toast, confirm, hapticLight } from "@/components/Ui";
 
@@ -153,7 +154,7 @@ export default function CharacterGallery() {
               onLongPress={() => { if (!selectMode) { setSelectMode(true); toggleSelect(item.id); } }}
               delayLongPress={300}
             >
-              <Image source={{ uri: item.image_url }} style={{ width: CELL, height: CELL, borderRadius: 6, backgroundColor: "#1c1c2a", opacity: selectMode && !checked ? 0.55 : 1 }} />
+              <CachedImage source={{ uri: item.image_url }} cachePolicy="read-only" style={{ width: CELL, height: CELL, borderRadius: 6, backgroundColor: "#1c1c2a", opacity: selectMode && !checked ? 0.55 : 1 }} />
               {selectMode ? (
                 <View style={[s.checkMark, checked && s.checkMarkOn]}>
                   {checked ? <Text style={s.checkText}>✓</Text> : null}
@@ -181,7 +182,7 @@ export default function CharacterGallery() {
           <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", padding: 20 }}>
             {preview && (
               <View>
-                <Image source={{ uri: preview.image_url }} style={s.previewImg} resizeMode="contain" />
+                <CachedImage source={{ uri: preview.image_url }} cachePolicy="read-only" style={s.previewImg} resizeMode="contain" />
                 {preview.image_prompt ? <Text style={s.previewPrompt}>{preview.image_prompt}</Text> : null}
                 <Pressable style={s.saveBtn} onPress={() => saveToAlbum(preview.image_url)} disabled={saving}>
                   {saving ? <ActivityIndicator color="#fff" /> : <Text style={s.saveText}>保存到相册</Text>}

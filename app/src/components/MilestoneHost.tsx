@@ -4,6 +4,7 @@ import {
 } from "react-native";
 import { useVideoPlayer, VideoView } from "expo-video";
 import { api } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
 
 type MilestoneData = {
   milestone_id?: number;
@@ -117,11 +118,11 @@ function MilestoneModal({ data, onClose }: { data: MilestoneData; onClose: () =>
             <View style={s.book}>
               {page === 1 ? (
                 data.comic_url_1
-                  ? <Image source={{ uri: data.comic_url_1 }} style={s.page} resizeMode="cover" />
+                  ? <CachedImage source={{ uri: data.comic_url_1 }} style={s.page} resizeMode="cover" />
                   : <View style={[s.page, s.placeholder]}><Text style={{ fontSize: 48 }}>💫</Text></View>
               ) : (
                 data.comic_url_2
-                  ? <Image source={{ uri: data.comic_url_2 }} style={s.page} resizeMode="cover" />
+                  ? <CachedImage source={{ uri: data.comic_url_2 }} style={s.page} resizeMode="cover" />
                   : <View style={[s.page, s.placeholder]}><Text style={{ fontSize: 48 }}>✨</Text></View>
               )}
               <View style={s.pageLabelBox}>

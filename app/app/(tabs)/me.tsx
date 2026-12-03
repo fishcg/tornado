@@ -1,6 +1,6 @@
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useRef, useState } from "react";
-import { ActivityIndicator, Image, Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import Constants from "expo-constants";
 import * as ImagePicker from "expo-image-picker";
 import * as FileSystem from "expo-file-system/legacy";
@@ -9,6 +9,8 @@ import { api } from "@/api/client";
 import { useAuth } from "@/store/auth";
 import { useAnnouncements } from "@/store/announcements";
 import { usePoints } from "@/store/points";
+import { CachedImage } from "@/components/CachedImage";
+import { clearImageCache, formatBytes, getImageCacheStats } from "@/cache/imageCache";
 import { confirm, toast, actionSheet, hapticLight } from "@/components/Ui";
 import { openAndroidPermissionGuide } from "@/components/AndroidPermissionGuideHost";
 
@@ -20,8 +22,34 @@ export default function Me() {
   const { balance, enabled, checkedToday, streak, todayReward, loadCheckinStatus, checkin } = usePoints();
   const [checkingIn, setCheckingIn] = useState(false);
   const [uploading, setUploading] = useState(false);
-  useFocusEffect(useCallback(() => { loadUnreadCount(); loadCheckinStatus(); }, [loadUnreadCount, loadCheckinStatus]));
+  const [cacheStats, setCacheStats] = useState<{ count: number; bytes: number }>({ count: 0, bytes: 0 });
+  const refreshCacheStats = useCallback(() => {
+    getImageCacheStats().then(setCacheStats).catch(() => {});
+  }, []);
+  useFocusEffect(useCallback(() => {
+    loadUnreadCount();
+    loadCheckinStatus();
+    refreshCacheStats();
+  }, [loadUnreadCount, loadCheckinStatus, refreshCacheStats]));
   const busyRef = useRef(false);
+
+  const onClearImageCache = async () => {
+    if (cacheStats.count === 0) {
+      toast("当前暂无本地图片缓存");
+      return;
+    }
+    const ok = await confirm({
+      title: "清理图片缓存",
+      message: `将清理本地已缓存的 ${cacheStats.count} 张图片（${formatBytes(cacheStats.bytes)}），下次查看时会重新从服务器加载。`,
+      confirmText: "清理",
+      destructive: true,
+    });
+    if (!ok) return;
+    await clearImageCache();
+    setCacheStats({ count: 0, bytes: 0 });
+    hapticLight();
+    toast("图片缓存已清理");
+  };
 
   const onCheckin = async () => {
     if (checkingIn || checkedToday) return;
@@ -109,7 +137,7 @@ export default function Me() {
   const initial = (username || "我")[0];
 
   return (
-    <View style={s.container}>
+    <ScrollView style={s.container} contentContainerStyle={s.content}>
       <View style={s.header}>
         <Text style={s.title}>我的</Text>
       </View>
@@ -118,7 +146,7 @@ export default function Me() {
         <Pressable style={s.avatarWrap} onPress={onAvatarPress} disabled={uploading}>
           <View style={s.avatar}>
             {avatarUrl
-              ? <Image source={{ uri: avatarUrl }} style={s.avatarImg} />
+              ? <CachedImage source={{ uri: avatarUrl }} style={s.avatarImg} />
               : <Text style={s.avatarText}>{initial}</Text>}
           </View>
           {uploading ? (
@@ -176,6 +204,16 @@ export default function Me() {
         </Pressable>
       ) : null}
 
+      <Pressable style={s.entry} onPress={onClearImageCache}>
+        <Text style={s.entryLabel}>本地图片缓存</Text>
+        <View style={s.entryRight}>
+          <Text style={s.entrySub}>
+            {cacheStats.count > 0 ? `${formatBytes(cacheStats.bytes)} · ${cacheStats.count} 张` : "0 B"}
+          </Text>
+          <Text style={s.entryArrow}>›</Text>
+        </View>
+      </Pressable>
+
       <Pressable style={s.btn} onPress={onLogout}>
         <Text style={s.btnText}>退出登录</Text>
       </Pressable>
@@ -188,12 +226,13 @@ export default function Me() {
           <Text style={s.aboutTag}>{Platform.OS} {String(Platform.Version ?? "")}</Text>
         </Text>
       </View>
-    </View>
+    </ScrollView>
   );
 }
 
 const s = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#0f0f17", padding: 16, paddingTop: 56 },
+  container: { flex: 1, backgroundColor: "#0f0f17" },
+  content: { padding: 16, paddingTop: 56, paddingBottom: 40 },
   header: { marginBottom: 24 },
   title: { color: "#fff", fontSize: 22, fontWeight: "700" },
 
@@ -232,8 +271,9 @@ const s = StyleSheet.create({
   btn: { backgroundColor: "#7e6fd0", padding: 14, borderRadius: 10, alignItems: "center", marginTop: 24 },
   btnText: { color: "#fff", fontWeight: "600" },
 
-  entry: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: "#1c1c2a", borderRadius: 10, paddingHorizontal: 16, paddingVertical: 16 },
+  entry: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: "#1c1c2a", borderRadius: 10, paddingHorizontal: 16, paddingVertical: 16, marginBottom: 10 },
   entryLabel: { color: "#fff", fontSize: 15 },
+  entrySub: { color: "#888", fontSize: 13 },
   entryRight: { flexDirection: "row", alignItems: "center", gap: 8 },
   entryArrow: { color: "#666", fontSize: 20, lineHeight: 20 },
   badge: { backgroundColor: "#ef4444", borderRadius: 10, minWidth: 20, height: 20, paddingHorizontal: 6, alignItems: "center", justifyContent: "center" },

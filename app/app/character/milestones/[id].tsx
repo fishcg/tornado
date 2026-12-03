@@ -5,6 +5,7 @@ import {
 } from "react-native";
 import { useVideoPlayer, VideoView } from "expo-video";
 import { api } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
 import PageHeader from "@/components/PageHeader";
 
 type Milestone = {
@@ -72,7 +73,7 @@ export default function MilestoneDetail() {
           <View style={s.comicCol}>
             <Text style={s.chapter}>第一章</Text>
             {item.comic_url_1 ? (
-              <Image source={{ uri: item.comic_url_1 }} style={s.comic} resizeMode="cover" />
+              <CachedImage source={{ uri: item.comic_url_1 }} style={s.comic} resizeMode="cover" />
             ) : (
               <View style={[s.comic, s.comicStub]}><Text style={{ fontSize: 28 }}>💫</Text></View>
             )}
@@ -80,7 +81,7 @@ export default function MilestoneDetail() {
           <View style={s.comicCol}>
             <Text style={s.chapter}>第二章</Text>
             {item.comic_url_2 ? (
-              <Image source={{ uri: item.comic_url_2 }} style={s.comic} resizeMode="cover" />
+              <CachedImage source={{ uri: item.comic_url_2 }} style={s.comic} resizeMode="cover" />
             ) : (
               <View style={[s.comic, s.comicStub]}><Text style={{ fontSize: 28 }}>💫</Text></View>
             )}

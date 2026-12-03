@@ -8,6 +8,8 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import Swipeable, { type SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 import { api } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
+import { prefetchImages } from "@/cache/imageCache";
 import { confirm, toast, hapticLight } from "@/components/Ui";
 import { IconBookmark } from "@/components/Icons";
 
@@ -55,6 +57,7 @@ export default function SessionsList() {
       setSessions(list);
       setCharacters(chars || []);
       setActiveName(active?.name || null);
+      prefetchImages(list.map((it) => it.character_avatar));
       // 新用户首次进入时若仅有欢迎会话，直接打开聊天页避免停在冷冰冰的列表页（只自动跳转一次）
       if (list.length === 1 && list[0].title === "初次见面") {
         const key = `@tornado_welcome_entered_${list[0].id}`;
@@ -204,7 +207,7 @@ export default function SessionsList() {
               >
                 <View style={s.groupAvatar}>
                   {group.avatar ? (
-                    <Image source={{ uri: group.avatar }} style={s.groupAvatarImg} />
+                    <CachedImage source={{ uri: group.avatar }} style={s.groupAvatarImg} />
                   ) : (
                     <Text style={s.groupAvatarText}>{initial}</Text>
                   )}

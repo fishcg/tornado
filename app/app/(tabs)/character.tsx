@@ -11,7 +11,11 @@ import * as FileSystem from "expo-file-system/legacy";
 import * as Haptics from "expo-haptics";
 import Swipeable from "react-native-gesture-handler/ReanimatedSwipeable";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { api } from "@/api/client";
+import { useAuth } from "@/store/auth";
+import { CachedImage, CachedImageBackground } from "@/components/CachedImage";
+import { prefetchImages } from "@/cache/imageCache";
 import { IconHeart, IconGallery, IconSparkle, IconTrophy, IconPhone, IconImage, IconBack, IconBookmark } from "@/components/Icons";
 import { confirm, toast, actionSheet } from "@/components/Ui";
 
@@ -23,6 +27,7 @@ const HERO_HEIGHT = Math.round(Dimensions.get("window").height / 3);
 
 export default function CharacterTab() {
   const router = useRouter();
+  const username = useAuth((s) => s.username);
   const [list, setList] = useState<Character[]>([]);
   const [active, setActive] = useState<ActiveDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -30,6 +35,22 @@ export default function CharacterTab() {
   const [switching, setSwitching] = useState<number | null>(null);
   const [cardsOpen, setCardsOpen] = useState(false);
   const swipeRefs = useRef<Map<number, SwipeableMethods>>(new Map());
+  const cacheKey = `@tornado_char_tab_${username || "anon"}`;
+
+  // 启动秒开：先读本地持久化的角色与背景图快照，再静默刷新远端数据
+  useEffect(() => {
+    let cancelled = false;
+    AsyncStorage.getItem(cacheKey).then((raw) => {
+      if (cancelled || !raw) return;
+      const snap = JSON.parse(raw);
+      if (Array.isArray(snap?.list) && snap.list.length) {
+        setList(snap.list);
+        if (snap.active) setActive(snap.active);
+        setLoading(false);
+      }
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [cacheKey]);
 
   const closeSwipe = (id: number) => swipeRefs.current.get(id)?.close();
 
@@ -66,12 +87,14 @@ export default function CharacterTab() {
         api<Character[]>("GET", "/characters"),
         api<ActiveDetail>("GET", "/character").catch(() => null),
       ]);
-      // 激活角色排到第一位
+      // 激活角色排到第一位，并持久化快照 + 预热背景卡与角色列表头像到本地缓存
       const sorted = [...chars].sort((a, b) => Number(b.is_active) - Number(a.is_active));
       setList(sorted);
       setActive(act);
+      AsyncStorage.setItem(cacheKey, JSON.stringify({ list: sorted, active: act })).catch(() => {});
+      prefetchImages([act?.card_url, ...sorted.map((c) => c.avatar_url)]);
     } catch {} finally { setLoading(false); setRefreshing(false); }
-  }, []);
+  }, [cacheKey]);
 
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
@@ -100,13 +123,13 @@ export default function CharacterTab() {
       >
         <View style={[s.hero, { height: HERO_HEIGHT }]}>
           {heroUri ? (
-            <ImageBackground source={{ uri: heroUri }} style={s.heroImg} resizeMode="cover">
+            <CachedImageBackground source={{ uri: heroUri }} style={s.heroImg} resizeMode="cover">
               <LinearGradient
                 colors={["transparent", "rgba(15,15,23,0.4)", "#0f0f17"]}
                 locations={[0.4, 0.75, 1]}
                 style={StyleSheet.absoluteFill}
               />
-            </ImageBackground>
+            </CachedImageBackground>
           ) : (
             <LinearGradient
               colors={["#2a1a35", "#1c1c2a", "#0f0f17"]}
@@ -196,7 +219,7 @@ export default function CharacterTab() {
                   onPress={() => activate(c.id)}>
                   <View style={[s.avatarSm, !c.avatar_url && { backgroundColor: c.is_active ? "#7e6fd0" : "#2a2a3a" }]}>
                     {c.avatar_url ? (
-                      <Image source={{ uri: c.avatar_url }} style={s.avatarSmImg} />
+                      <CachedImage source={{ uri: c.avatar_url }} style={s.avatarSmImg} />
                     ) : (
                       <Text style={s.avatarSmText}>{c.name?.[0] || "?"}</Text>
                     )}
@@ -368,7 +391,7 @@ function CardsModal({ visible, onClose, onChanged }: {
                 onLongPress={() => onLongPressCard(item)}
                 delayLongPress={400}
               >
-                <Image source={{ uri: item.image_url }} style={cs.cardImg} resizeMode="cover" />
+                <CachedImage source={{ uri: item.image_url }} style={cs.cardImg} resizeMode="cover" />
                 {item.is_active ? (
                   <View style={cs.activeBadge}>
                     <Text style={cs.activeText}>使用中</Text>

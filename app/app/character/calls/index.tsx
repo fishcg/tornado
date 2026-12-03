@@ -4,6 +4,7 @@ import {
   ActivityIndicator, FlatList, Image, Pressable, RefreshControl, StyleSheet, Text, View,
 } from "react-native";
 import { api } from "@/api/client";
+import { CachedImage } from "@/components/CachedImage";
 import { stopTts, TtsPlayerHost } from "@/audio/tts";
 import IncomingCall, { type IncomingCallData } from "@/components/IncomingCall";
 import PageHeader from "@/components/PageHeader";
@@ -88,7 +89,7 @@ export default function CallsList() {
             <View style={s.row}>
               <View style={s.icon}>
                 {av
-                  ? <Image source={{ uri: av }} style={s.iconImg} />
+                  ? <CachedImage source={{ uri: av }} style={s.iconImg} />
                   : <Text style={{ fontSize: 22 }}>📞</Text>}
               </View>
               <View style={{ flex: 1 }}>
