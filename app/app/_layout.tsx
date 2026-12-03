@@ -8,13 +8,17 @@ import { KeyboardProvider } from "react-native-keyboard-controller";
 import { useAuth } from "@/store/auth";
 import { useUi } from "@/store/ui";
 import { setupNotifications, ensureNotificationPermission, addNotificationResponseListener } from "@/notify";
+import { registerNotifeeBootHandlers, subscribeNotifeeEvents } from "@/notify/notifee";
 import { useGlobalNotifier, checkPendingIncomingCall } from "@/hooks/useGlobalNotifier";
 import { UiHost } from "@/components/Ui";
 import { AchievementHost } from "@/components/AchievementHost";
 import { MilestoneHost } from "@/components/MilestoneHost";
-import { IncomingCallHost } from "@/components/IncomingCallHost";
+import { IncomingCallHost, showIncomingCall } from "@/components/IncomingCallHost";
 import { UpdateGate } from "@/components/UpdateGate";
 import { AnnouncementHost } from "@/components/AnnouncementHost";
+
+// 模块顶层同步注册 Notifee 前台服务与后台通知事件（Android 强制要求）
+registerNotifeeBootHandlers();
 
 export default function RootLayout() {
   const { ready, signedIn, hydrate } = useAuth();
@@ -33,7 +37,7 @@ export default function RootLayout() {
 
   useEffect(() => { hydrate(); hydrateUi(); }, [hydrate, hydrateUi]);
 
-  // 初始化通知 + 申请权限 + 监听点通知（Expo Go 下静默降级为 no-op）
+  // 初始化通知 + 申请权限 + 监听点通知与 Notifee 全屏来电/接听按钮（Expo Go 下静默降级）
   useEffect(() => {
     setupNotifications();
     ensureNotificationPermission();
@@ -44,7 +48,23 @@ export default function RootLayout() {
         setTimeout(() => { checkPendingIncomingCall(); }, 300);
       }
     }).then((s) => { sub = s; });
-    return () => { sub?.remove(); };
+
+    const unsubNotifee = subscribeNotifeeEvents((ev) => {
+      if (!ev) return;
+      if (ev.sessionId) router.push(`/chat/${ev.sessionId}`);
+      if (ev.type === "incoming_call") {
+        if (ev.call) {
+          showIncomingCall({ ...ev.call, autoAnswer: ev.action === "answer" });
+        } else {
+          setTimeout(() => { checkPendingIncomingCall(); }, 250);
+        }
+      }
+    });
+
+    return () => {
+      sub?.remove();
+      unsubNotifee();
+    };
   }, [router]);
 
   // 全局 WS：在 App 任何位置都能收来电 / 主动消息，决定是否弹本地通知

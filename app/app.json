@@ -57,7 +57,8 @@
         }
       ],
       "expo-asset",
-      "expo-video"
+      "expo-video",
+      "./plugins/withNotifeeAndroid"
     ],
     "experiments": {
       "typedRoutes": true

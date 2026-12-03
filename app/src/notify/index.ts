@@ -1,6 +1,13 @@
 import { Platform } from "react-native";
 import Constants from "expo-constants";
 import { api } from "@/api/client";
+import type { IncomingCallData } from "@/components/IncomingCall";
+import {
+  setupNotifeeChannels,
+  requestNotifeePermission,
+  displayChatNotifee,
+  displayIncomingCallNotifee,
+} from "@/notify/notifee";
 
 // Expo Go (SDK 53+) 不再支持 expo-notifications，要走 dev client / 真机 build。
 // 这里做成 lazy load + 静默降级：如果不可用，所有 API 都变 no-op。
@@ -25,6 +32,7 @@ async function lazyLoad() {
 export async function setupNotifications() {
   if (configured) return;
   configured = true;
+  await setupNotifeeChannels();
   const N = await lazyLoad();
   if (!N) return;
 
@@ -60,6 +68,7 @@ export async function setupNotifications() {
 export async function ensureNotificationPermission() {
   if (permissionRequested) return;
   permissionRequested = true;
+  await requestNotifeePermission();
   const N = await lazyLoad();
   if (!N) return;
   try {
@@ -127,9 +136,18 @@ type CallNotifData = {
   charName?: string;
   script?: string;
   sessionId?: number | null;
+  call?: IncomingCallData;
 };
 
 export async function showIncomingCallNotification(d: CallNotifData) {
+  // Android 优先走 Notifee 全屏来电通知（锁屏亮屏弹电话页 + 悬浮接听/挂断按钮 + 持续响铃）
+  const callObj: IncomingCallData = d.call || {
+    char_name: d.charName,
+    script: d.script,
+    session_id: d.sessionId ?? undefined,
+  };
+  if (await displayIncomingCallNotifee(callObj)) return;
+
   const N = await lazyLoad();
   if (!N) return;
   try {
@@ -139,7 +157,7 @@ export async function showIncomingCallNotification(d: CallNotifData) {
         body: d.script ? d.script.slice(0, 80) : "点开接听",
         sound: "default",
         priority: N.AndroidNotificationPriority?.MAX,
-        data: { type: "incoming_call", session_id: d.sessionId ?? null },
+        data: { type: "incoming_call", session_id: d.sessionId ?? null, call_log_id: callObj.call_log_id ?? null },
       },
       trigger: Platform.OS === "android" ? { channelId: "incoming-call" } : null,
     });
@@ -153,6 +171,9 @@ type ChatNotifData = {
 };
 
 export async function showChatNotification(d: ChatNotifData) {
+  // Android 优先走 Notifee HIGH 通道横幅提醒（覆盖在其它应用顶部弹出）
+  if (await displayChatNotifee(d)) return;
+
   const N = await lazyLoad();
   if (!N) return;
   try {

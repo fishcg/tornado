@@ -19,6 +19,8 @@ export type IncomingCallData = {
   audio_url?: string | null;
   tts_lang?: string;
   show_subtitle?: boolean;
+  /** 从悬浮来电通知点击「接听」按钮直接进入通话时设为 true */
+  autoAnswer?: boolean;
 };
 
 type Props = {
@@ -97,7 +99,12 @@ export default function IncomingCall({ visible, data, onClose }: Props) {
         });
       } catch (e) { console.warn("[call] ring 失败", e); }
     };
-    playRing();
+    if (data.autoAnswer) {
+      // 用户在系统悬浮来电栏已点过「接听」，跳过响铃直接进入通话
+      onAccept();
+    } else {
+      playRing();
+    }
 
     // 头像脉冲
     const loop = Animated.loop(Animated.sequence([

@@ -4,6 +4,7 @@ import { useSegments } from "expo-router";
 import { useAuth } from "@/store/auth";
 import { api, wsUrl } from "@/api/client";
 import { showIncomingCallNotification, showChatNotification, registerPushToken } from "@/notify";
+import { startKeepAliveService, stopKeepAliveService } from "@/notify/notifee";
 import { showAchievement } from "@/components/AchievementHost";
 import { showMilestone } from "@/components/MilestoneHost";
 import { showIncomingCall } from "@/components/IncomingCallHost";
@@ -39,10 +40,14 @@ export function useGlobalNotifier() {
     inChatRef.current = { active: inChat, sid: sidFromRoute };
   }, [segments]);
 
-  // 登录后注册远程推送 token + 检查一次是否有待接来电
+  // 登录后注册远程推送 token、启动 Android 后台保活服务，并检查一次是否有待接来电
   useEffect(() => {
-    if (!signedIn) return;
+    if (!signedIn) {
+      stopKeepAliveService();
+      return;
+    }
     registerPushToken();
+    startKeepAliveService();
     checkPendingIncomingCall();
   }, [signedIn]);
 
@@ -85,22 +90,25 @@ export function useGlobalNotifier() {
           const onSameChat = inChatRef.current.active && inChatRef.current.sid === p.session_id;
 
           if (p.incoming_call) {
+            const callPayload: IncomingCallData = {
+              call_log_id: p.call_log_id,
+              msg_id: p.msg_id,
+              session_id: p.session_id,
+              char_name: p.char_name,
+              script: p.script,
+              audio_url: p.audio_url,
+              tts_lang: p.tts_lang,
+            };
             if (inForeground) {
               // 前台无论在首页、角色页还是聊天页，直接弹全局来电响铃界面
-              showIncomingCall({
-                call_log_id: p.call_log_id,
-                msg_id: p.msg_id,
-                session_id: p.session_id,
-                char_name: p.char_name,
-                script: p.script,
-                audio_url: p.audio_url,
-                tts_lang: p.tts_lang,
-              });
+              showIncomingCall(callPayload);
             } else {
+              // 后台/锁屏：Notifee 发全屏来电通知（锁屏亮屏弹全屏电话页，亮屏顶部弹接听/挂断条）
               showIncomingCallNotification({
                 charName: p.char_name,
                 script: p.script,
                 sessionId: p.session_id,
+                call: callPayload,
               });
             }
           }
