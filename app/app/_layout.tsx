@@ -13,7 +13,7 @@ import { useGlobalNotifier, checkPendingIncomingCall } from "@/hooks/useGlobalNo
 import { UiHost } from "@/components/Ui";
 import { AchievementHost } from "@/components/AchievementHost";
 import { MilestoneHost } from "@/components/MilestoneHost";
-import { IncomingCallHost, showIncomingCall } from "@/components/IncomingCallHost";
+import { IncomingCallHost, showIncomingCall, markCallHandled } from "@/components/IncomingCallHost";
 import { AndroidPermissionGuideHost } from "@/components/AndroidPermissionGuideHost";
 import { UpdateGate } from "@/components/UpdateGate";
 import { AnnouncementHost } from "@/components/AnnouncementHost";
@@ -44,7 +44,9 @@ export default function RootLayout() {
     ensureNotificationPermission();
     let sub: { remove: () => void } | null = null;
     addNotificationResponseListener(({ type, sessionId }) => {
-      if (sessionId) router.push(`/chat/${sessionId}`);
+      if (sessionId) {
+        router.navigate(type === "chat" ? `/chat/${sessionId}?autoplay=1` : `/chat/${sessionId}`);
+      }
       if (type === "incoming_call") {
         setTimeout(() => { checkPendingIncomingCall(); }, 300);
       }
@@ -52,7 +54,13 @@ export default function RootLayout() {
 
     const unsubNotifee = subscribeNotifeeEvents((ev) => {
       if (!ev) return;
-      if (ev.sessionId) router.push(`/chat/${ev.sessionId}`);
+      if (ev.action === "decline") {
+        markCallHandled(ev.callLogId);
+        return;
+      }
+      if (ev.sessionId) {
+        router.navigate(ev.type === "chat" ? `/chat/${ev.sessionId}?autoplay=1` : `/chat/${ev.sessionId}`);
+      }
       if (ev.type === "incoming_call") {
         if (ev.call) {
           showIncomingCall({ ...ev.call, autoAnswer: ev.action === "answer" });

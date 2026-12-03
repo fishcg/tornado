@@ -9,6 +9,11 @@ let _triggerCall: ((d: IncomingCallData) => void) | null = null;
 const _shownCallIds = new Set<number>();
 const _endListeners = new Set<CallEndListener>();
 
+/** 标记某通来电已处理（接听/挂断/拒接），避免切回前台或通知事件重复弹响铃窗 */
+export function markCallHandled(callLogId?: number | null) {
+  if (callLogId) _shownCallIds.add(callLogId);
+}
+
 /** 全局触发来电弹窗（任意页面均可用，按 call_log_id 自动去重；autoAnswer 可升级已有响铃弹窗） */
 export function showIncomingCall(d: IncomingCallData) {
   if (d.call_log_id && _shownCallIds.has(d.call_log_id) && !d.autoAnswer) return;

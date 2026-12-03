@@ -9,8 +9,10 @@ const canUseNotifee = Platform.OS === "android" && !isExpoGo;
 
 const KEEPALIVE_ID = "tornado-keepalive";
 const CHANNEL_KEEPALIVE = "tornado-keepalive";
-const CHANNEL_CHAT = "tornado-chat-v2";
+const CHANNEL_CHAT = "tornado-chat-v3";
 const CHANNEL_CALL = "tornado-call-v2";
+
+const _notifiedChatMsgIds = new Set<number>();
 
 let _mod: any = null;
 let _channelsReady = false;
@@ -101,6 +103,7 @@ export function registerNotifeeBootHandlers() {
           if (callLogId) {
             await api("POST", `/call-logs/${callLogId}/missed`).catch(() => {});
           }
+          emitTapEvent(parseEventData(data, "decline"));
           return;
         }
         if (type === EventType.ACTION_PRESS && actionId === "call_answer") {
@@ -139,6 +142,8 @@ export async function setupNotifeeChannels() {
       importance: AndroidImportance.HIGH,
       sound: "default",
       vibration: true,
+      vibrationPattern: [150, 200],
+      lights: true,
       visibility: AndroidVisibility.PUBLIC,
     });
     await notifee.createChannel({
@@ -206,32 +211,48 @@ export async function stopKeepAliveService() {
   } catch {}
 }
 
-/** 后台/锁屏高优消息横幅通知（弹出顶部提醒 + 声音） */
-export async function displayChatNotifee(d: { charName?: string; text?: string; sessionId?: number | null }) {
+/** 后台/锁屏高优消息横幅通知（顶部悬浮弹窗 + 声音 + 震动，按 msgId 去重） */
+export async function displayChatNotifee(d: { charName?: string; text?: string; sessionId?: number | null; msgId?: number | null }) {
   const mod = loadNotifeeSync();
   if (!mod) return false;
+  if (d.msgId && _notifiedChatMsgIds.has(d.msgId)) return true;
+  if (d.msgId) {
+    _notifiedChatMsgIds.add(d.msgId);
+    if (_notifiedChatMsgIds.size > 200) {
+      const first = _notifiedChatMsgIds.values().next().value;
+      if (first != null) _notifiedChatMsgIds.delete(first);
+    }
+  }
   await setupNotifeeChannels();
   const notifee = mod.default;
-  const { AndroidImportance, AndroidVisibility } = mod;
+  const { AndroidCategory, AndroidImportance, AndroidVisibility } = mod;
   const cleanBody = (d.text || "")
     .replace(/[（(][^）)]{0,80}[）)]/g, "")
     .replace(/\s{2,}/g, " ")
     .trim()
     .slice(0, 100);
+  const notifId = d.msgId ? `chat-${d.msgId}` : `chat-${Date.now()}`;
   try {
     await notifee.displayNotification({
+      id: notifId,
       title: d.charName || "新消息",
       body: cleanBody || "发来了一条新消息",
       data: {
         type: "chat",
         session_id: d.sessionId ? String(d.sessionId) : "",
+        msg_id: d.msgId ? String(d.msgId) : "",
       },
       android: {
         channelId: CHANNEL_CHAT,
+        category: AndroidCategory?.MESSAGE,
         importance: AndroidImportance.HIGH,
         visibility: AndroidVisibility.PUBLIC,
         autoCancel: true,
+        onlyAlertOnce: false,
+        showTimestamp: true,
+        timestamp: Date.now(),
         sound: "default",
+        vibrationPattern: [150, 200],
         color: "#7e6fd0",
         pressAction: { id: "default", launchActivity: "default" },
       },
@@ -240,6 +261,23 @@ export async function displayChatNotifee(d: { charName?: string; text?: string; 
   } catch {
     return false;
   }
+}
+
+/** 清除当前会话已展示的聊天通知，避免进入聊天页后通知栏还残留 */
+export async function cancelChatNotifications(sessionId?: number | null) {
+  const mod = loadNotifeeSync();
+  if (!mod) return;
+  const notifee = mod.default;
+  try {
+    const displayed = await notifee.getDisplayedNotifications();
+    for (const item of displayed || []) {
+      const data = item?.notification?.data;
+      if (data?.type !== "chat") continue;
+      if (!sessionId || Number(data.session_id) === Number(sessionId)) {
+        if (item.id) await notifee.cancelNotification(item.id).catch(() => {});
+      }
+    }
+  } catch {}
 }
 
 /** 后台/锁屏全屏来电通知：锁屏直接亮屏拉起电话页，亮屏时顶部悬浮来电条带「挂断 / 接听」 */
@@ -326,7 +364,12 @@ export function subscribeNotifeeEvents(cb: (ev: NotifeeTapEvent) => void): () =>
     if (initial.notification.id && initial.notification.data.type === "incoming_call") {
       notifee.cancelNotification(initial.notification.id).catch(() => {});
     }
-    cb(parseEventData(initial.notification.data, action)!);
+    const ev = parseEventData(initial.notification.data, action);
+    if (!ev) return;
+    if (ev.action === "decline" && ev.callLogId) {
+      api("POST", `/call-logs/${ev.callLogId}/missed`).catch(() => {});
+    }
+    cb(ev);
   }).catch(() => {});
 
   const unsub = notifee.onForegroundEvent(({ type, detail }: any) => {
@@ -338,6 +381,8 @@ export function subscribeNotifeeEvents(cb: (ev: NotifeeTapEvent) => void): () =>
       if (notifId) notifee.cancelNotification(notifId).catch(() => {});
       const callLogId = data?.call_log_id ? Number(data.call_log_id) : 0;
       if (callLogId) api("POST", `/call-logs/${callLogId}/missed`).catch(() => {});
+      const ev = parseEventData(data, "decline");
+      if (ev) cb(ev);
       return;
     }
     if (type === EventType.ACTION_PRESS && actionId === "call_answer") {

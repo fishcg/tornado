@@ -1,11 +1,12 @@
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useMemo, useRef, useState } from "react";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   ActivityIndicator, Animated, Easing, FlatList, Image, LayoutAnimation, Platform,
   Pressable, RefreshControl, StyleSheet, Text, UIManager, View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import Swipeable from "react-native-gesture-handler/ReanimatedSwipeable";
+import Swipeable, { type SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 import { api } from "@/api/client";
 import { confirm, toast, hapticLight } from "@/components/Ui";
 import { IconBookmark } from "@/components/Icons";
@@ -42,7 +43,7 @@ export default function SessionsList() {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const swipeRefs = useRef<Map<number, Swipeable>>(new Map());
+  const swipeRefs = useRef<Map<number, SwipeableMethods>>(new Map());
 
   const load = useCallback(async () => {
     try {
@@ -54,8 +55,17 @@ export default function SessionsList() {
       setSessions(list);
       setCharacters(chars || []);
       setActiveName(active?.name || null);
+      // 新用户首次进入时若仅有欢迎会话，直接打开聊天页避免停在冷冰冰的列表页（只自动跳转一次）
+      if (list.length === 1 && list[0].title === "初次见面") {
+        const key = `@tornado_welcome_entered_${list[0].id}`;
+        AsyncStorage.getItem(key).then((done) => {
+          if (done === "1") return;
+          AsyncStorage.setItem(key, "1").catch(() => {});
+          router.push(`/chat/${list[0].id}`);
+        }).catch(() => {});
+      }
     } catch {} finally { setLoading(false); setRefreshing(false); }
-  }, []);
+  }, [router]);
 
   useFocusEffect(useCallback(() => { load(); }, [load]));
 
@@ -214,10 +224,10 @@ export default function SessionsList() {
                 return (
                   <Swipeable
                     key={item.id}
-                    ref={(r) => {
-                      if (r) swipeRefs.current.set(item.id, r as any);
+                    ref={((r: SwipeableMethods | null) => {
+                      if (r) swipeRefs.current.set(item.id, r);
                       else swipeRefs.current.delete(item.id);
-                    }}
+                    }) as any}
                     renderRightActions={renderRightActions(item.id)}
                     friction={1.6}
                     rightThreshold={30}

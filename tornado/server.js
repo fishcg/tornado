@@ -691,6 +691,41 @@ async function decideAutoImage(userText, assistantReply, recentMsgs, previousSce
   }
 }
 
+// 明确属于「用户主动要求拍照/发图」的意图（不受自动发图轮次限制，也不计入自动发图冷却）
+function isUserRequestedPhoto(userText = "") {
+  return /自拍|发张?照片|发张?图|发个?照片|发个?图|来张?照片|来张?图|拍张|拍一张|拍个照|拍照|给我拍|发我一张|看看你的照片|看你照片|画一张/.test(userText);
+}
+
+// 角色回复里明确承诺刚拍了/发了照片的兜底（收紧词表，避免"我看看/给你看"等口语误触发）
+function isReplyPhotoIntent(cleanText = "") {
+  return /拍了张|拍好了|自拍|刚拍的|拍一张|拍给你|发张照片|给你拍了|照片发你/.test(cleanText);
+}
+
+// 判断本会话是否满足「自动发图最小间隔轮次」要求（手动场景图 content="" 与用户主动要图均不计入）
+function checkAutoImageTurnLimit(session, allMsgs, minTurns) {
+  const limit = Math.max(0, Math.floor(Number(minTurns) || 0));
+  if (limit <= 0) return { allowed: true, turnsSince: Infinity, limit: 0 };
+
+  let anchorId = session?.last_auto_image_message_id ? Number(session.last_auto_image_message_id) : null;
+  if (!anchorId) {
+    // 兼容历史会话：回溯最后一条非空文字且带图的 assistant 消息（手动场景图 content="" 会自动排除）
+    for (let i = allMsgs.length - 1; i >= 0; i--) {
+      const m = allMsgs[i];
+      if (m.role === "assistant" && m.image_url && String(m.content || "").trim() !== "") {
+        anchorId = Number(m.id);
+        break;
+      }
+    }
+  }
+
+  let turnsSince = 0;
+  for (const m of allMsgs) {
+    if (m.role !== "user") continue;
+    if (!anchorId || Number(m.id) > anchorId) turnsSince++;
+  }
+  return { allowed: turnsSince >= limit, turnsSince, limit, anchorId };
+}
+
 // 检查并消耗每日图片配额，返回 true 表示允许生成
 async function consumeDailyImageQuota(userId) {
   const dailyLimit = Number(await getGlobalSetting("daily_scene_image_limit", "5"));
@@ -1163,13 +1198,24 @@ async function _generateMoodAvatar(mood, userId, characterArg = null, { force = 
 
 // 后台静默生成指定角色的所有情绪头像（跳过已有且外貌未变的）
 const _pregenerateRunning = new Set();
+const _pregenerateEpoch = new Map();
+const _pregeneratePending = new Map();
 const PREGEN_BUDGET_MS = 3 * 60 * 1000; // 单轮预生成总时长上限，避免上游故障时长时间占用
 async function pregenerateMoodAvatars(characterName, moodsToGenerate = null, userId, opts = {}) {
   const key = `${userId}-${characterName}`;
   if (_pregenerateRunning.has(key)) {
-    console.log(`情绪头像预生成已在进行中，跳过 [${characterName}]`);
+    if (opts.force) {
+      // 外貌/参考图变更强制重生成：标记新 epoch 中断旧循环，并排队用最新 charObj 立即重跑
+      _pregenerateEpoch.set(key, (_pregenerateEpoch.get(key) || 0) + 1);
+      _pregeneratePending.set(key, { characterName, moodsToGenerate, userId, opts });
+      console.log(`情绪头像预生成收到 force 更新，已排队重跑 [${characterName}]`);
+    } else {
+      console.log(`情绪头像预生成已在进行中，跳过 [${characterName}]`);
+    }
     return;
   }
+  const myEpoch = (_pregenerateEpoch.get(key) || 0) + 1;
+  _pregenerateEpoch.set(key, myEpoch);
   _pregenerateRunning.add(key);
   let charObj = opts.charObj || null;
   if (!charObj && userId != null && characterName) {
@@ -1181,6 +1227,10 @@ async function pregenerateMoodAvatars(characterName, moodsToGenerate = null, use
   console.log(`开始预生成情绪头像 [${characterName}]，共 ${moods.length} 个: ${moods.join(", ")}`);
   try {
     for (const mood of moods) {
+      if (_pregenerateEpoch.get(key) !== myEpoch) {
+        console.log(`情绪头像预生成被新任务取代，中止旧轮次 [${characterName}]`);
+        break;
+      }
       if (Date.now() > deadline) {
         skipped = moods.length - ok - failed;
         console.log(`情绪头像预生成超时（上限 ${Math.round(PREGEN_BUDGET_MS / 60000)} 分钟），跳过剩余 ${skipped} 个 [${characterName}]`);
@@ -1198,6 +1248,11 @@ async function pregenerateMoodAvatars(characterName, moodsToGenerate = null, use
     _pregenerateRunning.delete(key);
   }
   console.log(`情绪头像预生成完成 [${characterName}]：成功 ${ok}，失败 ${failed}${skipped ? `，超时跳过 ${skipped}` : ""}`);
+  const next = _pregeneratePending.get(key);
+  if (next) {
+    _pregeneratePending.delete(key);
+    pregenerateMoodAvatars(next.characterName, next.moodsToGenerate, next.userId, next.opts).catch(() => {});
+  }
 }
 
 async function updateMood(sessionId, recentMsgs, userId, targetMsgId = null) {
@@ -2038,9 +2093,23 @@ async function handleRequest(req, res) {
     await dbRun("INSERT INTO user_settings (user_id) VALUES (?)", [userId]);
     await ensureDefaultCharacter(userId);
     await ensurePointAccount(userId); // 注册赠送初始小鱼干（写 signup 流水）
+    // 为新用户创建欢迎会话与默认角色开场白，避免注册后面对空白列表
+    let welcomeSessionId = null;
+    try {
+      const welcomeSession = await createSession(userId, "初次见面");
+      if (welcomeSession?.id) {
+        welcomeSessionId = welcomeSession.id;
+        const activeChar = await getActiveCharacter(userId);
+        const cname = activeChar?.name || DEFAULT_CHARACTER.name;
+        const greeting = "（双臂抱胸，挑眉打量了你一眼）哼，终于来了？别傻站着，有什么想说的就直说吧——我今天刚好有空听听。";
+        await appendMessage(welcomeSession.id, "assistant", greeting, cname, userId);
+      }
+    } catch (e) {
+      console.warn(`[register] 创建欢迎会话失败 user=${userId}: ${e.message}`);
+    }
     const sid = await createAuthSession(userId, username);
     res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": `sid=${sid}; HttpOnly; Path=/; SameSite=Lax` });
-    res.end(JSON.stringify({ ok: true, username, is_new_user: true, token: sid }));
+    res.end(JSON.stringify({ ok: true, username, is_new_user: true, welcome_session_id: welcomeSessionId, token: sid }));
     return;
   }
 
@@ -2474,6 +2543,7 @@ async function handleRequest(req, res) {
     if (method === "GET" && pathname === "/admin/global-settings") {
       send(res, 200, {
         chat_image_enabled: await getGlobalSetting("chat_image_enabled", "1"),
+        auto_image_min_turns: await getGlobalSetting("auto_image_min_turns", "10"),
         daily_scene_image_limit: await getGlobalSetting("daily_scene_image_limit", "5"),
         daily_avatar_image_limit: await getGlobalSetting("daily_avatar_image_limit", "20"),
         affection_interval: await getGlobalSetting("affection_interval", "3"),
@@ -2501,6 +2571,11 @@ async function handleRequest(req, res) {
     if (method === "PATCH" && pathname === "/admin/global-settings") {
       const body = await readBody(req);
       if ("chat_image_enabled" in body) await setGlobalSetting("chat_image_enabled", body.chat_image_enabled ? "1" : "0");
+      if ("auto_image_min_turns" in body) {
+        const raw = Number(body.auto_image_min_turns);
+        const n = Number.isFinite(raw) ? Math.max(0, Math.min(200, Math.floor(raw))) : 10;
+        await setGlobalSetting("auto_image_min_turns", String(n));
+      }
       if ("daily_scene_image_limit" in body) {
         const n = Math.max(0, Math.floor(Number(body.daily_scene_image_limit) || 5));
         await setGlobalSetting("daily_scene_image_limit", String(n));
@@ -2574,6 +2649,7 @@ async function handleRequest(req, res) {
       }
       send(res, 200, {
         chat_image_enabled: await getGlobalSetting("chat_image_enabled", "1"),
+        auto_image_min_turns: await getGlobalSetting("auto_image_min_turns", "10"),
         daily_scene_image_limit: await getGlobalSetting("daily_scene_image_limit", "5"),
         daily_avatar_image_limit: await getGlobalSetting("daily_avatar_image_limit", "20"),
         affection_interval: await getGlobalSetting("affection_interval", "3"),
@@ -3224,10 +3300,17 @@ async function handleRequest(req, res) {
       return;
     }
     // 标记本角色的卡片/头像生成在 cost_create_character 内已含，不再额外扣图片费
+    if (body.is_active) {
+      await dbRun("UPDATE characters SET is_active = 0 WHERE user_id = ? AND id != ?", [userId, result.insertId]);
+      await dbRun("UPDATE characters SET is_active = 1 WHERE id = ? AND user_id = ?", [result.insertId, userId]);
+    }
     const createdChar = await dbGet("SELECT * FROM characters WHERE id = ? AND user_id = ?", [result.insertId, userId]);
     send(res, 200, { id: result.insertId, name: body.name.trim() });
-    if (createdChar) pregenerateMoodAvatars(createdChar.name, null, userId, { charObj: createdChar }).catch(() => {});
-    generateStoryProject(userId, result.insertId, body.story_type || "romance").catch(() => {});
+    // 若客户端传了 defer_assets（如 App 需先上传参考图再触发），等随后 PATCH trigger_assets 再按完整人设+参考图一次性生成
+    if (!body.defer_assets) {
+      if (createdChar) pregenerateMoodAvatars(createdChar.name, null, userId, { charObj: createdChar }).catch(() => {});
+      generateStoryProject(userId, result.insertId, body.story_type || "romance").catch(() => {});
+    }
     return;
   }
 
@@ -3254,8 +3337,12 @@ async function handleRequest(req, res) {
     if (typeof body.soul_content === "string") await dbRun("UPDATE characters SET soul_content = ? WHERE id = ? AND user_id = ?", [body.soul_content.trim(), charId, userId]);
     const updatedChar = await dbGet("SELECT * FROM characters WHERE id = ? AND user_id = ?", [charId, userId]);
     send(res, 200, { ok: true });
-    if (updatedChar && (body.is_active || appearanceChanged)) {
-      pregenerateMoodAvatars(updatedChar.name, null, userId, { force: appearanceChanged, charObj: updatedChar }).catch(() => {});
+    if (updatedChar && (body.is_active || appearanceChanged || body.trigger_assets)) {
+      pregenerateMoodAvatars(updatedChar.name, null, userId, { force: appearanceChanged || !!body.trigger_assets, charObj: updatedChar }).catch(() => {});
+    }
+    if (updatedChar && body.trigger_assets) {
+      const hasStory = await dbGet("SELECT id FROM story_projects WHERE user_id = ? AND character_id = ? LIMIT 1", [userId, charId]).catch(() => null);
+      if (!hasStory) generateStoryProject(userId, charId, body.story_type || "romance").catch(() => {});
     }
     return;
   }
@@ -3831,8 +3918,16 @@ async function handleRequest(req, res) {
       }
     }
 
+    const autoImageMinTurns = Math.max(0, Math.floor(Number(await getGlobalSetting("auto_image_min_turns", "10")) || 0));
+    const userAskedPhoto = isUserRequestedPhoto(userText);
+    const autoImgCheck = checkAutoImageTurnLimit(session, allMsgs, autoImageMinTurns);
+    let effectiveSystemPrompt = systemPrompt;
+    if (ttsSettings.chatImageEnabled && !userAskedPhoto && !autoImgCheck.allowed) {
+      effectiveSystemPrompt += "\n\n（系统提示：距离上次自动发图轮次未满，本轮请只用纯文字自然回复，不要主动说「刚拍了照片给你看」，也不要输出 [IMG:] 标记。）";
+    }
+
     const messages = [
-      { role: "system", content: systemPrompt },
+      { role: "system", content: effectiveSystemPrompt },
       ...recent.map((m) => ({ role: m.role, content: m.content }))
     ];
 
@@ -3915,38 +4010,47 @@ async function handleRequest(req, res) {
     // 提取图片标记，存纯文字到数据库
     let { cleanText, prompt: imgPrompt } = extractImageTag(fullReply);
     let imgSilent = false;
+    let isAutoImage = false;
 
     if (!ttsSettings.chatImageEnabled) {
       // 关闭聊天插图时，忽略所有图片生成
       imgPrompt = null;
+    } else if (userAskedPhoto) {
+      // 用户明确要求拍照/发图：视为用户主动生成，不受自动发图轮次限制，也不计入自动发图冷却
+      if (!imgPrompt) {
+        console.log("[主动要图] 检测到用户主动要求拍照/发图但未带标记，用 LLM 生成图片描述");
+        try {
+          imgPrompt = await generateImagePrompt(userText, cleanText, recent, previousScene, userId);
+        } catch (err) {
+          console.error("生成图片描述失败:", err.message);
+          imgPrompt = "selfie photo, casual pose, natural lighting";
+        }
+      }
+    } else if (!autoImgCheck.allowed) {
+      // 角色自动发图（[IMG:] / 回复兜底 / decideAutoImage）统一受后台「最小对话轮次」限制
+      if (imgPrompt) {
+        console.log(`[自动插图] 跳过模型自带 [IMG:]：距上次自动发图仅 ${autoImgCheck.turnsSince} 轮（限制 ≥ ${autoImgCheck.limit} 轮）`);
+      }
+      imgPrompt = null;
     } else {
-      // 兜底：角色回复或用户消息暗示要发图但没带 [IMG:] 标记，根据上下文生成描述
-      if (!imgPrompt) {
-        const replyHasPhoto = /拍了|给你看|发你|自拍|拍好了|拍的|拍一张|拍给你|发给你|照片|看看/.test(cleanText);
-        const userAskedPhoto = /拍|自拍|照片|发图|看看你|发一张|给我看/.test(userText);
-        if (replyHasPhoto || userAskedPhoto) {
-          console.log("检测到拍照意图但没带标记，用 LLM 生成图片描述");
-          try {
-            imgPrompt = await generateImagePrompt(userText, cleanText, recent, previousScene, userId);
-          } catch (err) {
-            console.error("生成图片描述失败:", err.message);
-            imgPrompt = "selfie photo, casual pose, natural lighting";
-          }
+      // 满足轮次条件：依次走 [IMG:] 标记 -> 明确拍照承诺兜底 -> AI 静默判断是否适合配图
+      if (!imgPrompt && isReplyPhotoIntent(cleanText)) {
+        console.log("[自动插图] 检测到角色承诺发图但未带标记，用 LLM 生成图片描述");
+        try {
+          imgPrompt = await generateImagePrompt(userText, cleanText, recent, previousScene, userId);
+        } catch (err) {
+          console.error("生成图片描述失败:", err.message);
+          imgPrompt = "selfie photo, casual pose, natural lighting";
         }
       }
-
-      // 再次兜底：没有显式/启发式插图时，让 AI 判断是否静默插图
-      // 冷却：最近 6 条 assistant 消息里已有图片则跳过，避免每轮都发图
       if (!imgPrompt) {
-        const recentImgCount = recent.slice(-6).filter((m) => m.role === "assistant" && m.image_url).length;
-        if (recentImgCount === 0) {
-          const autoPrompt = await decideAutoImage(userText, cleanText, recent, previousScene, userId);
-          if (autoPrompt) {
-            imgPrompt = autoPrompt;
-            imgSilent = true;
-          }
+        const autoPrompt = await decideAutoImage(userText, cleanText, recent, previousScene, userId);
+        if (autoPrompt) {
+          imgPrompt = autoPrompt;
+          imgSilent = true;
         }
       }
+      if (imgPrompt) isAutoImage = true;
     }
 
     const msgId = await appendMessage(sessionId, "assistant", cleanText, charName, userId);
@@ -3980,6 +4084,10 @@ async function handleRequest(req, res) {
     }
 
     if (imgPrompt && imgAllowed) {
+      if (isAutoImage) {
+        // 仅自动发图刷新轮次锚点（立即落库，防止异步生图期间下一轮连发）；用户主动生成不更新
+        await dbRun("UPDATE sessions SET last_auto_image_message_id = ? WHERE id = ?", [msgId, sessionId]);
+      }
       fireImageGeneration(Number(msgId), imgPrompt, sessionId, { silent: imgSilent, previousScene, imageFallbackEnabled: ttsSettings.imageFallbackEnabled, userId, character: char, refund: { amount: imageCost, reason: "refund_image", ref: `msg:${msgId}` } });
     }
 
@@ -4156,11 +4264,14 @@ async function handleRequest(req, res) {
     return;
   }
 
-  // GET /messages/:id/image — 前端轮询图片生成状态
+  // GET /messages/:id/image — 前端轮询图片生成状态（限本人会话）
   const imgPollMatch = pathname.match(/^\/messages\/(\d+)\/image$/);
   if (method === "GET" && imgPollMatch) {
     const msgId = Number(imgPollMatch[1]);
-    const row = await dbGet("SELECT content, image_url FROM messages WHERE id = ?", [msgId]);
+    const row = await dbGet(
+      "SELECT m.content, m.image_url FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.id = ? AND s.user_id = ?",
+      [msgId, userId]
+    );
     if (!row) {
       send(res, 404, { error: "message not found" });
       return;
@@ -4175,11 +4286,14 @@ async function handleRequest(req, res) {
     return;
   }
 
-  // POST /messages/:id/image — 重新生成该消息的图片
+  // POST /messages/:id/image — 重新生成该消息的图片（限本人会话）
   if (method === "POST" && imgPollMatch) {
     const msgId = Number(imgPollMatch[1]);
     if (pendingImages.has(msgId)) { send(res, 200, { ok: true, pending: true }); return; }
-    const msg = await dbGet("SELECT id, session_id, content, image_prompt FROM messages WHERE id = ?", [msgId]);
+    const msg = await dbGet(
+      "SELECT m.id, m.session_id, m.content, m.image_prompt FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.id = ? AND s.user_id = ?",
+      [msgId, userId]
+    );
     if (!msg) { send(res, 404, { error: "message not found" }); return; }
     const sessionId = msg.session_id;
     const settings = await getUserSettings(userId);
@@ -4200,11 +4314,14 @@ async function handleRequest(req, res) {
     return;
   }
 
-  // DELETE /messages/:id — 撤回该消息及之后的所有消息（用于重新生成）
+  // DELETE /messages/:id — 撤回该消息及之后的所有消息（用于重新生成，限本人会话）
   const deleteMsgMatch = pathname.match(/^\/messages\/(\d+)$/);
   if (method === "DELETE" && deleteMsgMatch) {
     const msgId = Number(deleteMsgMatch[1]);
-    const msg = await getMessage(msgId);
+    const msg = await dbGet(
+      "SELECT m.id, m.session_id FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.id = ? AND s.user_id = ?",
+      [msgId, userId]
+    );
     if (!msg) {
       send(res, 404, { error: "message not found" });
       return;
@@ -4214,11 +4331,14 @@ async function handleRequest(req, res) {
     return;
   }
 
-  // DELETE /messages/:id/single — 只删除这一条消息
+  // DELETE /messages/:id/single — 只删除这一条消息（限本人会话）
   const deleteSingleMatch = pathname.match(/^\/messages\/(\d+)\/single$/);
   if (method === "DELETE" && deleteSingleMatch) {
     const msgId = Number(deleteSingleMatch[1]);
-    const msg = await getMessage(msgId);
+    const msg = await dbGet(
+      "SELECT m.id, m.session_id FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.id = ? AND s.user_id = ?",
+      [msgId, userId]
+    );
     if (!msg) {
       send(res, 404, { error: "message not found" });
       return;
@@ -4602,9 +4722,10 @@ async function sendPushToUser(userId, { title, body, data = {}, channelId = "cha
   }
 }
 
-// 每 2 分钟检查一次，超过配置时长没有用户消息则主动发起
+// 每 2 分钟检查一次，超过配置时长没有用户消息则主动发起（不要求停留在聊天页，支持后台 WS 与远程推送）
 const PROACTIVE_IDLE_MS = PROACTIVE_IDLE_MINUTES * 60 * 1000;
 const PROACTIVE_CHECK_MS = 2 * 60 * 1000;
+const PROACTIVE_ACTIVE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 setInterval(async () => {
   const sessions = await listAllActiveSessions();
@@ -4613,6 +4734,7 @@ setInterval(async () => {
   for (const session of sessions) {
     if (!session.last_user_at) continue;
     const idleMs = now - new Date(session.last_user_at).getTime();
+    if (idleMs > PROACTIVE_ACTIVE_WINDOW_MS) continue;
     const sessionIdleMs = session.proactive_idle_minutes
       ? session.proactive_idle_minutes * 60 * 1000
       : PROACTIVE_IDLE_MS;
@@ -4626,10 +4748,8 @@ setInterval(async () => {
         : nowHHMM >= session.dnd_start || nowHHMM < session.dnd_end;
       if (inDnd) continue;
     }
-    // 只推给有活跃连接的 session
-    const clients = sessionClients.get(session.id);
-    if (!clients || clients.size === 0) continue;
     const sessionUserId = session.user_id ?? null;
+    if (!sessionUserId) continue;
     // 主动消息扣费（§9.4）：余额不足时跳过该次主动消息（不发送、不扣、不报错）
     const proactiveCost = await getPointConfig("cost_chat");
     if (await pointsEnabled() && sessionUserId) {
@@ -4646,23 +4766,41 @@ setInterval(async () => {
     if (!text) continue;
     const { cleanText, prompt: imgPrompt } = extractImageTag(text);
     const boundChar = await getSessionCharacter(session, sessionUserId);
-    const msgId = await appendMessage(session.id, "assistant", cleanText, boundChar?.name || await getCharacterName(sessionUserId), sessionUserId);
+    const charName = boundChar?.name || await getCharacterName(sessionUserId);
+    const msgId = await appendMessage(session.id, "assistant", cleanText, charName, sessionUserId);
     // 主动消息落库成功 → 扣聊天费
     await spendPoints(sessionUserId, proactiveCost, "chat", `proactive:${session.id}`);
-    const payload = { proactive: true, msg_id: Number(msgId), text: cleanText };
+    const payload = { proactive: true, session_id: session.id, char_name: charName, msg_id: Number(msgId), text: cleanText };
+    const updatedMsgs = await getMessages(session.id);
     if (imgPrompt) {
-      const previousScene = await getLastImagePrompt(session.id);
-      const imageCost = await getPointConfig("cost_image");
-      const r = await spendPoints(sessionUserId, imageCost, "image", `msg:${msgId}`);
-      if (r.ok) {
-        payload.image_pending = true;
-        fireImageGeneration(Number(msgId), imgPrompt, session.id, { silent: true, previousScene, userId: sessionUserId, character: boundChar, refund: { amount: imageCost, reason: "refund_image", ref: `msg:${msgId}` } });
+      const proactiveSettings = sessionUserId ? await getUserSettings(sessionUserId) : { chatImageEnabled: true };
+      const minTurns = Math.max(0, Math.floor(Number(await getGlobalSetting("auto_image_min_turns", "10")) || 0));
+      const turnCheck = checkAutoImageTurnLimit(session, updatedMsgs, minTurns);
+      if (!proactiveSettings.chatImageEnabled || !turnCheck.allowed) {
+        console.log(`[主动插图] 跳过 session=${session.id}：开关=${proactiveSettings.chatImageEnabled} 距上次自动图=${turnCheck.turnsSince}/${turnCheck.limit}轮`);
       } else {
-        console.log(`[主动插图] 用户 ${sessionUserId} 小鱼干不足，跳过插图`);
+        const previousScene = await getLastImagePrompt(session.id);
+        const imageCost = await getPointConfig("cost_image");
+        const r = await spendPoints(sessionUserId, imageCost, "image", `msg:${msgId}`);
+        if (r.ok) {
+          await dbRun("UPDATE sessions SET last_auto_image_message_id = ? WHERE id = ?", [msgId, session.id]);
+          payload.image_pending = true;
+          fireImageGeneration(Number(msgId), imgPrompt, session.id, { silent: true, previousScene, userId: sessionUserId, character: boundChar, refund: { amount: imageCost, reason: "refund_image", ref: `msg:${msgId}` } });
+        } else {
+          console.log(`[主动插图] 用户 ${sessionUserId} 小鱼干不足，跳过插图`);
+        }
       }
     }
-    pushToSession(session.id, payload);
-    const updatedMsgs = await getMessages(session.id);
+    // 推给用户全量 WS（含全局保活 WS 与聊天页 WS）；若未停留在当前聊天页则补发远程推送通知
+    pushToUser(sessionUserId, payload);
+    if (!hasActiveSessionClient(session.id)) {
+      sendPushToUser(sessionUserId, {
+        title: charName,
+        body: cleanText.replace(/[（(][^）)]{0,80}[）)]/g, "").trim().slice(0, 100) || "发来了一条新消息",
+        channelId: "chat",
+        data: { type: "chat", session_id: session.id, msg_id: Number(msgId) }
+      }).catch(() => {});
+    }
     trackSessionStateUpdate(
       session.id,
       Promise.allSettled([updateMood(session.id, updatedMsgs, sessionUserId, Number(msgId))])
@@ -4762,6 +4900,9 @@ setInterval(async () => {
 
     const idleMs = now - new Date(lastUserAt).getTime();
     if (idleMs < callIdleMs) continue;
+
+    // 上次来电后用户若一直没再发消息，不再每小时重复拨打
+    if (session.last_call_at && lastUserAt <= session.last_call_at) continue;
 
     // 冷却期
     if (session.last_call_at && (now - new Date(session.last_call_at).getTime()) < callCooldownMs) continue;

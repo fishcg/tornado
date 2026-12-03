@@ -550,6 +550,11 @@
           </label>
           <label for="globalImageToggle">开启全局生图（关闭后所有用户均不生图）</label>
         </div>
+        <h3 style="margin-top:16px">自动发图最小间隔（轮）</h3>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <input type="number" id="autoImageMinTurns" min="0" max="200" style="width:80px;padding:6px 10px;background:var(--bg-input,#1e1e2e);border:1px solid var(--border,#333);border-radius:6px;color:inherit;font-size:14px">
+          <span style="color:var(--text-dim);font-size:13px">每隔至少多少轮对话才允许角色自动发一张图（默认 10，0 = 不限制；用户手动生成或主动要图不受限也不计入）</span>
+        </div>
         <h3 style="margin-top:16px">每日手动插图上限（张/人）</h3>
         <div style="display:flex;align-items:center;gap:10px">
           <input type="number" id="dailySceneImageLimit" min="0" max="999" style="width:80px;padding:6px 10px;background:var(--bg-input,#1e1e2e);border:1px solid var(--border,#333);border-radius:6px;color:inherit;font-size:14px">
@@ -963,6 +968,7 @@ async function loadSystem() {
   ]);
   if (settings) {
     document.getElementById("globalImageToggle").checked = settings.chat_image_enabled !== "0";
+    document.getElementById("autoImageMinTurns").value = settings.auto_image_min_turns ?? "10";
     document.getElementById("dailySceneImageLimit").value = settings.daily_scene_image_limit ?? "5";
     document.getElementById("affectionInterval").value = settings.affection_interval ?? "3";
     document.getElementById("manualAffectionToggle").checked = settings.manual_affection_enabled !== "0";
@@ -993,6 +999,8 @@ document.getElementById("milestoneMode").addEventListener("change", function() {
 
 document.getElementById("saveGlobalSettingsBtn").addEventListener("click", async () => {
   const enabled = document.getElementById("globalImageToggle").checked;
+  const rawAutoImgTurns = document.getElementById("autoImageMinTurns").value.trim();
+  const autoImageMinTurns = rawAutoImgTurns === "" ? 10 : Math.max(0, Math.min(200, Math.floor(Number(rawAutoImgTurns))));
   const limit = Number(document.getElementById("dailySceneImageLimit").value) || 0;
   const affectionInterval = Number(document.getElementById("affectionInterval").value) || 3;
   const manualAffectionEnabled = document.getElementById("manualAffectionToggle").checked;
@@ -1004,7 +1012,7 @@ document.getElementById("saveGlobalSettingsBtn").addEventListener("click", async
   const ttsInstructionEnabled = document.getElementById("ttsInstructionToggle").checked;
   const ttsTagsEnabled = document.getElementById("ttsTagsToggle").checked;
   const ttsSyncReply = document.getElementById("ttsSyncReplyToggle").checked;
-  const data = await api("/admin/global-settings", { method: "PATCH", body: JSON.stringify({ chat_image_enabled: enabled, daily_scene_image_limit: limit, affection_interval: affectionInterval, manual_affection_enabled: manualAffectionEnabled, milestone_mode: milestoneMode, milestone_video_duration: milestoneVideoDuration, deepseek_thinking: deepseekThinking, multi_char_awareness: multiCharAwareness, story_mode_enabled: document.getElementById("storyModeToggle").checked, story_branch_interval: Number(document.getElementById("storyBranchInterval").value) || 10, tts_channel: ttsChannel, tts_instruction_enabled: ttsInstructionEnabled, tts_tags_enabled: ttsTagsEnabled, tts_sync_reply: ttsSyncReply }) });
+  const data = await api("/admin/global-settings", { method: "PATCH", body: JSON.stringify({ chat_image_enabled: enabled, auto_image_min_turns: autoImageMinTurns, daily_scene_image_limit: limit, affection_interval: affectionInterval, manual_affection_enabled: manualAffectionEnabled, milestone_mode: milestoneMode, milestone_video_duration: milestoneVideoDuration, deepseek_thinking: deepseekThinking, multi_char_awareness: multiCharAwareness, story_mode_enabled: document.getElementById("storyModeToggle").checked, story_branch_interval: Number(document.getElementById("storyBranchInterval").value) || 10, tts_channel: ttsChannel, tts_instruction_enabled: ttsInstructionEnabled, tts_tags_enabled: ttsTagsEnabled, tts_sync_reply: ttsSyncReply }) });
   if (data) showMsg("已保存");
 });
 

@@ -1488,6 +1488,8 @@ let _wsReconnectDelay = 1000;
 
 function handleWsPayload(payload) {
   if (payload.proactive) {
+    if (payload.session_id && payload.session_id !== currentSessionId) return;
+    if (payload.msg_id && document.querySelector(`[data-msg-id="${payload.msg_id}"]`)) return;
     const bubble = appendBubble("assistant", payload.text, "", null, payload.msg_id, new Date().toISOString());
     if (payload.image_pending && payload.msg_id) {
       pollForImage(payload.msg_id, bubble, { silent: true });

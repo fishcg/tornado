@@ -13,10 +13,17 @@ export default function Register() {
   const [err, setErr] = useState<string | null>(null);
 
   const onSubmit = async () => {
-    if (!username.trim() || !password) return;
+    if (!username.trim() || !password) {
+      setErr("请输入用户名和密码");
+      return;
+    }
+    if (!invite.trim()) {
+      setErr("请输入邀请码");
+      return;
+    }
     setBusy(true); setErr(null);
     try {
-      await register(username.trim(), password, invite.trim() || undefined);
+      await register(username.trim(), password, invite.trim());
       router.replace("/");
     } catch (e: any) {
       setErr(e.message || "注册失败");
@@ -28,9 +35,9 @@ export default function Register() {
       <Text style={s.title}>注册</Text>
       <TextInput style={s.input} placeholder="用户名" placeholderTextColor="#666"
         autoCapitalize="none" value={username} onChangeText={setUsername} />
-      <TextInput style={s.input} placeholder="密码" placeholderTextColor="#666"
+      <TextInput style={s.input} placeholder="密码（至少 6 位）" placeholderTextColor="#666"
         secureTextEntry value={password} onChangeText={setPassword} />
-      <TextInput style={s.input} placeholder="邀请码（可选）" placeholderTextColor="#666"
+      <TextInput style={s.input} placeholder="邀请码（必填）" placeholderTextColor="#666"
         autoCapitalize="none" value={invite} onChangeText={setInvite} />
       {err && <Text style={s.err}>{err}</Text>}
       <Pressable style={[s.btn, busy && { opacity: 0.5 }]} disabled={busy} onPress={onSubmit}>

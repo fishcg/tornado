@@ -11,12 +11,20 @@ import {
 } from "@/notify/notifee";
 
 const STORAGE_KEY = "@tornado_android_bg_guide_v1";
+const TURNS_KEY = "@tornado_android_bg_guide_turns_v1";
+const GUIDE_TRIGGER_TURNS = 2;
 
 let _openGuideFn: (() => void) | null = null;
+let _maybeTriggerAfterChatFn: (() => void) | null = null;
 
 /** 允许从设置页随时手动重新打开 Android 后台权限引导 */
 export function openAndroidPermissionGuide() {
   _openGuideFn?.();
+}
+
+/** 聊天完成一轮回复后调用：满 2 轮且尚未提示过时，在自然建立陪伴感后再软弹出权限引导 */
+export function notifyChatTurnCompleted() {
+  _maybeTriggerAfterChatFn?.();
 }
 
 export function AndroidPermissionGuideHost() {
@@ -42,21 +50,33 @@ export function AndroidPermissionGuideHost() {
     return () => { _openGuideFn = null; };
   }, [refreshStatus]);
 
-  // 首次安装登录后自动弹出一次（延迟 1.5s 避开首屏系统通知权限框）
+  // 延迟到完成 2 轮真实对话后再引导一次（避开新用户冷启动首屏打断）
   useEffect(() => {
-    if (Platform.OS !== "android" || !signedIn) return;
+    if (Platform.OS !== "android" || !signedIn) {
+      _maybeTriggerAfterChatFn = null;
+      return;
+    }
     let timer: any = null;
     let cancelled = false;
-    AsyncStorage.getItem(STORAGE_KEY).then((seen) => {
-      if (cancelled || seen === "1") return;
-      timer = setTimeout(async () => {
+    _maybeTriggerAfterChatFn = () => {
+      AsyncStorage.multiGet([STORAGE_KEY, TURNS_KEY]).then((pairs) => {
         if (cancelled) return;
-        await refreshStatus();
-        setVisible(true);
-      }, 1500);
-    }).catch(() => {});
+        const seen = pairs[0]?.[1];
+        if (seen === "1") return;
+        const turns = (Number(pairs[1]?.[1] || "0") || 0) + 1;
+        AsyncStorage.setItem(TURNS_KEY, String(turns)).catch(() => {});
+        if (turns < GUIDE_TRIGGER_TURNS) return;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(async () => {
+          if (cancelled) return;
+          await refreshStatus();
+          setVisible(true);
+        }, 1200);
+      }).catch(() => {});
+    };
     return () => {
       cancelled = true;
+      _maybeTriggerAfterChatFn = null;
       if (timer) clearTimeout(timer);
     };
   }, [signedIn, refreshStatus]);
@@ -84,9 +104,9 @@ export function AndroidPermissionGuideHost() {
     <Modal visible transparent animationType="fade" statusBarTranslucent onRequestClose={dismiss}>
       <View style={s.backdrop}>
         <View style={s.card}>
-          <Text style={s.title}>开启后台消息与来电提醒</Text>
+          <Text style={s.title}>别错过她的消息和来电</Text>
           <Text style={s.sub}>
-            为了在切到其他应用或锁屏时也能及时弹出消息通知和来电页面，请完成以下两项设置：
+            开启后，就算你切到别的应用或锁屏，她想你时也能弹出消息通知、给你打电话：
           </Text>
 
           <ScrollView style={s.scroll} contentContainerStyle={{ gap: 12 }}>

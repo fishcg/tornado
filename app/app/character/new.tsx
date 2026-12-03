@@ -59,8 +59,20 @@ export default function NewCharacter() {
     if (!n) return;
     setBusy(true);
     try {
-      const r = await api<{ id: number }>("POST", "/characters", { name: n, soul_content: soul });
-      // 有参考图先上传，确保随后激活时的卡片/头像生成走图生图
+      // 一次提交完整人设，并通过 defer_assets 延迟头像与剧情生成，待参考图上传完毕后统一触发
+      const r = await api<{ id: number }>("POST", "/characters", {
+        name: n,
+        appearance,
+        description,
+        personality,
+        values_content: valuesContent,
+        boundaries_content: boundariesContent,
+        habits_content: habitsContent,
+        speech_examples: speechExamples,
+        soul_content: soul,
+        defer_assets: true,
+      });
+      // 若选了参考图，先上传再触发资产生成，确保所有头像与剧情都基于完整人设+参考图一次生成
       if (refImage) {
         try {
           await uploadRefImage(r.id, refImage);
@@ -68,13 +80,8 @@ export default function NewCharacter() {
           toast(e.message || "参考图上传失败，将使用文字生成形象", "err");
         }
       }
-      // 第二步：把结构化字段一起补上
       await api("PATCH", `/characters/${r.id}`, {
-        appearance, description, personality,
-        values_content: valuesContent,
-        boundaries_content: boundariesContent,
-        habits_content: habitsContent,
-        speech_examples: speechExamples,
+        trigger_assets: true,
         ...(activate ? { is_active: true } : {}),
       });
       router.back();

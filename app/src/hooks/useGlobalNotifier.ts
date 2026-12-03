@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { AppState, AppStateStatus } from "react-native";
-import { useSegments } from "expo-router";
+import { useGlobalSearchParams, useSegments } from "expo-router";
 import { useAuth } from "@/store/auth";
 import { api, wsUrl } from "@/api/client";
 import { showIncomingCallNotification, showChatNotification, registerPushToken } from "@/notify";
@@ -25,20 +25,20 @@ export async function checkPendingIncomingCall() {
 export function useGlobalNotifier() {
   const signedIn = useAuth((s) => s.signedIn);
   const segments = useSegments();
+  const params = useGlobalSearchParams<{ sessionId?: string }>();
 
   const wsRef = useRef<WebSocket | null>(null);
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   const inChatRef = useRef<{ active: boolean; sid: number | null }>({ active: false, sid: null });
   const reconnectFnRef = useRef<(() => void) | null>(null);
 
-  // 跟踪当前是否在聊天页 + 在哪个会话
+  // 跟踪当前是否在聊天页 + 在哪个会话（用 searchParams 取真实 sessionId，避免 segments 返回 "[sessionId]"）
   useEffect(() => {
     const inChat = segments[0] === "chat";
-    const sidFromRoute = inChat
-      ? Number((segments[1] as any) || 0) || null
-      : null;
+    const rawSid = Array.isArray(params.sessionId) ? params.sessionId[0] : params.sessionId;
+    const sidFromRoute = inChat ? (Number(rawSid || 0) || null) : null;
     inChatRef.current = { active: inChat, sid: sidFromRoute };
-  }, [segments]);
+  }, [segments, params.sessionId]);
 
   // 登录后注册远程推送 token、启动 Android 后台保活服务，并检查一次是否有待接来电
   useEffect(() => {
@@ -57,6 +57,9 @@ export function useGlobalNotifier() {
       const prev = appStateRef.current;
       appStateRef.current = st;
       if (signedIn && prev !== "active" && st === "active") {
+        // 用户刚从系统权限设置回来时，若保活服务或 push token 尚未就绪则补启
+        startKeepAliveService();
+        registerPushToken();
         checkPendingIncomingCall();
         const ws = wsRef.current;
         if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
@@ -119,6 +122,7 @@ export function useGlobalNotifier() {
                 charName: p.char_name,
                 text: p.content,
                 sessionId: p.session_id,
+                msgId: p.msg_id,
               });
             }
           }
@@ -129,6 +133,7 @@ export function useGlobalNotifier() {
                 charName: p.char_name,
                 text: p.text,
                 sessionId: p.session_id,
+                msgId: p.msg_id,
               });
             }
           }

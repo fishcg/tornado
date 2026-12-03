@@ -8,7 +8,7 @@ type AuthState = {
   signedIn: boolean;
   hydrate: () => Promise<void>;
   login: (username: string, password: string) => Promise<void>;
-  register: (username: string, password: string, inviteCode?: string) => Promise<void>;
+  register: (username: string, password: string, inviteCode?: string) => Promise<{ welcomeSessionId?: number | null }>;
   logout: () => Promise<void>;
   setAvatarUrl: (url: string | null) => void;
 };
@@ -45,11 +45,12 @@ export const useAuth = create<AuthState>((set) => ({
   },
 
   register: async (username, password, inviteCode) => {
-    const r = await api<{ ok: boolean; username: string; token: string }>(
+    const r = await api<{ ok: boolean; username: string; token: string; welcome_session_id?: number | null }>(
       "POST", "/auth/register", { username, password, invite_code: inviteCode }
     );
     await saveToken(r.token);
     set({ signedIn: true, username: r.username, avatarUrl: null });
+    return { welcomeSessionId: r.welcome_session_id ?? null };
   },
 
   logout: async () => {

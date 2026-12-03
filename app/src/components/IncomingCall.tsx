@@ -119,6 +119,20 @@ export default function IncomingCall({ visible, data, onClose }: Props) {
     };
   }, [visible, data?.call_log_id]);
 
+  // 弹窗已处于响铃态时，若外部通过悬浮通知「接听」升级为 autoAnswer=true，立刻接听
+  useEffect(() => {
+    if (visible && phase === "ringing" && data?.autoAnswer) {
+      onAccept();
+    }
+  }, [visible, phase, data?.call_log_id, data?.autoAnswer]);
+
+  const onDecline = () => {
+    if (data?.call_log_id) {
+      api("POST", `/call-logs/${data.call_log_id}/missed`).catch(() => {});
+    }
+    finish(false);
+  };
+
   const onAccept = () => {
     if (!data) return;
     if (ringRef.current) { try { ringRef.current.pause(); } catch {} try { ringRef.current.remove(); } catch {} ringRef.current = null; }
@@ -204,7 +218,7 @@ export default function IncomingCall({ visible, data, onClose }: Props) {
           <View style={[s.actions, phase !== "ringing" && s.actionsCenter]}>
             {phase === "ringing" ? (
               <View style={s.btnWrap}>
-                <Pressable style={[s.btn, s.btnDecline]} onPress={() => finish(false)}>
+                <Pressable style={[s.btn, s.btnDecline]} onPress={onDecline}>
                   <PhoneIcon rotated />
                 </Pressable>
                 <Text style={s.btnLabel}>挂断</Text>

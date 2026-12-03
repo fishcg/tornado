@@ -468,6 +468,7 @@ export async function initDb() {
   await ensureColumn(pool, "sessions", "last_emotion_call_at", "VARCHAR(64)");
   await ensureColumn(pool, "sessions", "diary_generated", "INT NOT NULL DEFAULT 0");
   await ensureColumn(pool, "sessions", "last_diary_message_id", "INT");
+  await ensureColumn(pool, "sessions", "last_auto_image_message_id", "INT");
   await ensureColumn(pool, "messages", "image_url", "TEXT");
   await ensureColumn(pool, "messages", "image_prompt", "TEXT");
   await ensureColumn(pool, "messages", "character_name", "VARCHAR(255)");

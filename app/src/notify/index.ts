@@ -7,7 +7,10 @@ import {
   requestNotifeePermission,
   displayChatNotifee,
   displayIncomingCallNotifee,
+  cancelChatNotifications,
 } from "@/notify/notifee";
+
+export { cancelChatNotifications };
 
 // Expo Go (SDK 53+) 不再支持 expo-notifications，要走 dev client / 真机 build。
 // 这里做成 lazy load + 静默降级：如果不可用，所有 API 都变 no-op。
@@ -168,12 +171,23 @@ type ChatNotifData = {
   charName?: string;
   text?: string;
   sessionId?: number | null;
+  msgId?: number | null;
 };
 
+const _fallbackNotifiedMsgIds = new Set<number>();
+
 export async function showChatNotification(d: ChatNotifData) {
-  // Android 优先走 Notifee HIGH 通道横幅提醒（覆盖在其它应用顶部弹出）
+  // Android 优先走 Notifee HIGH 通道横幅提醒（覆盖在其它应用顶部弹出，内置 msgId 去重）
   if (await displayChatNotifee(d)) return;
 
+  if (d.msgId && _fallbackNotifiedMsgIds.has(d.msgId)) return;
+  if (d.msgId) {
+    _fallbackNotifiedMsgIds.add(d.msgId);
+    if (_fallbackNotifiedMsgIds.size > 200) {
+      const first = _fallbackNotifiedMsgIds.values().next().value;
+      if (first != null) _fallbackNotifiedMsgIds.delete(first);
+    }
+  }
   const N = await lazyLoad();
   if (!N) return;
   try {
@@ -182,7 +196,7 @@ export async function showChatNotification(d: ChatNotifData) {
         title: d.charName || "新消息",
         body: d.text ? d.text.slice(0, 100) : "",
         sound: "default",
-        data: { type: "chat", session_id: d.sessionId ?? null },
+        data: { type: "chat", session_id: d.sessionId ?? null, msg_id: d.msgId ?? null },
       },
       trigger: Platform.OS === "android" ? { channelId: "chat" } : null,
     });

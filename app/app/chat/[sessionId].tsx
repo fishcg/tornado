@@ -13,7 +13,9 @@ import { api, baseUrl, clientHeaders, loadToken } from "@/api/client";
 import { streamChat } from "@/hooks/useSSE";
 import { useWS } from "@/hooks/useWS";
 import { playTts, stopTts, TtsPlayerHost, useTtsPlayingId } from "@/audio/tts";
+import { showChatNotification, cancelChatNotifications } from "@/notify";
 import { showIncomingCall, subscribeCallEnded } from "@/components/IncomingCallHost";
+import { notifyChatTurnCompleted } from "@/components/AndroidPermissionGuideHost";
 import AvatarsModal from "@/components/AvatarsModal";
 import { confirm, toast, actionSheet, hapticLight } from "@/components/Ui";
 import { moodInfo } from "@/constants/mood";
@@ -73,7 +75,7 @@ function renderBubbleParts(text: string, collapseAction = false) {
 }
 
 export default function ChatScreen() {
-  const { sessionId } = useLocalSearchParams<{ sessionId: string }>();
+  const { sessionId, autoplay } = useLocalSearchParams<{ sessionId: string; autoplay?: string }>();
   const sid = Number(sessionId);
   const router = useRouter();
   const [messages, setMessages] = useState<Msg[]>([]);
@@ -151,6 +153,9 @@ export default function ChatScreen() {
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const semiAutoRef = useRef(false);
   const playedTtsIdsRef = useRef<Set<number>>(new Set());
+  const pendingBgTtsRef = useRef<{ url: string; msgId?: number } | null>(null);
+  const charNameRef = useRef<string>("");
+  const autoplayConsumedRef = useRef(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [ingesting, setIngesting] = useState(false);
   const [avatarsOpen, setAvatarsOpen] = useState(false);
@@ -208,6 +213,7 @@ export default function ChatScreen() {
       }), []);
 
   const load = useCallback(async () => {
+    cancelChatNotifications(sid).catch(() => {});
     try {
       const [page, char, sess, settings] = await Promise.all([
         api<any>("GET", `/sessions/${sid}/messages?limit=${PAGE}`).catch(() => null),
@@ -223,14 +229,26 @@ export default function ChatScreen() {
       // 取最近一条带图的消息作为背景
       const lastImg = [...items].reverse().find((m) => m.image_url);
       if (lastImg?.image_url) setChatBg(lastImg.image_url);
-      if (char) setCharacter({ id: char.id, name: char.name, affection: (char as any).affection ?? 10 });
+      if (char) {
+        charNameRef.current = char.name;
+        setCharacter({ id: char.id, name: char.name, affection: (char as any).affection ?? 10 });
+      }
       if (sess) {
         setMood(sess.mood || "neutral");
         setAutoMode(!!sess.auto_mode);
       }
       if (settings) setCollapseAction(!!settings.collapseAction);
+      // 从后台通知点进来时，自动播放最新一条尚未播放的角色语音
+      if (autoplay === "1" && !autoplayConsumedRef.current && items.length > 0) {
+        const newest = items[items.length - 1];
+        if (newest?.role === "assistant" && newest.tts_audio_url && typeof newest.id === "number" && !playedTtsIdsRef.current.has(newest.id)) {
+          autoplayConsumedRef.current = true;
+          playedTtsIdsRef.current.add(newest.id);
+          playTts(newest.tts_audio_url, newest.id);
+        }
+      }
     } catch {} finally { setLoading(false); }
-  }, [sid, normalize]);
+  }, [sid, normalize, autoplay]);
 
   // 上滑加载更早消息（inverted 列表的 onEndReached）
   const loadOlder = useCallback(async () => {
@@ -267,24 +285,53 @@ export default function ChatScreen() {
     });
   }, [sid]);
 
-  // 切到别的应用再切回前台：静默同步最新消息（把在后台生成完的角色回复与语音拉回来）
+  // 前台直接播放语音；在后台/锁屏时不自动出声，暂存待用户点回前台再播放
+  const scheduleOrPlayTts = useCallback((audioUrl: string, msgId?: number | null) => {
+    if (!audioUrl) return;
+    if (msgId && playedTtsIdsRef.current.has(msgId)) return;
+    const inForeground = AppState.currentState === "active" && appStateRef.current === "active";
+    if (inForeground) {
+      if (msgId) playedTtsIdsRef.current.add(msgId);
+      playTts(audioUrl, msgId ?? audioUrl);
+    } else {
+      pendingBgTtsRef.current = { url: audioUrl, msgId: msgId ?? undefined };
+    }
+  }, []);
+
+  const flushPendingBgTts = useCallback(() => {
+    const pending = pendingBgTtsRef.current;
+    if (!pending) return;
+    pendingBgTtsRef.current = null;
+    if (pending.msgId && playedTtsIdsRef.current.has(pending.msgId)) return;
+    if (pending.msgId) playedTtsIdsRef.current.add(pending.msgId);
+    playTts(pending.url, pending.msgId ?? pending.url);
+  }, []);
+
+  // 切到别的应用再切回前台：清除本会话通知、播放后台暂存的语音，并静默同步最新消息
   useEffect(() => {
     const sub = AppState.addEventListener("change", async (st) => {
       const prev = appStateRef.current;
       appStateRef.current = st;
       if (prev !== "active" && st === "active" && sid) {
+        cancelChatNotifications(sid).catch(() => {});
+        flushPendingBgTts();
         try {
           const page = await api<any>("GET", `/sessions/${sid}/messages?limit=${PAGE}`);
           const rawItems = Array.isArray(page) ? page : (page?.items || []);
           const latest = normalize(rawItems);
           if (!latest.length) return;
+          let resolvedPending = false;
           setMessages((cur) => {
             const hasPending = cur.some((it) => it.pending || String(it.id).startsWith("tmp-"));
             const lastReal = [...cur].reverse().find((it) => typeof it.id === "number");
             const newest = latest[latest.length - 1];
             const newerArrived = !lastReal || (typeof newest.id === "number" && newest.id > Number(lastReal.id));
-            if (hasPending || newerArrived) {
-              // 若刚在后台收到新回复且带语音，自动播一次
+            // 若本地有正在等待回复的占位气泡，但服务端尚未落库新 assistant 回复，不要抹掉占位气泡
+            if (hasPending && !(newerArrived && newest.role === "assistant")) {
+              return cur;
+            }
+            if (newerArrived) {
+              resolvedPending = hasPending;
               if (newest.role === "assistant" && newest.tts_audio_url && typeof newest.id === "number" && !playedTtsIdsRef.current.has(newest.id)) {
                 playedTtsIdsRef.current.add(newest.id);
                 playTts(newest.tts_audio_url, newest.id);
@@ -295,13 +342,15 @@ export default function ChatScreen() {
             const byId = new Map(latest.map((m) => [m.id, m]));
             return cur.map((it) => byId.get(it.id) || it);
           });
-          setSending(false);
-          setTyping(false);
+          if (resolvedPending) {
+            setSending(false);
+            setTyping(false);
+          }
         } catch {}
       }
     });
     return () => sub.remove();
-  }, [sid, normalize]);
+  }, [sid, normalize, flushPendingBgTts]);
   useEffect(() => {
     // 切角色时清除上一次缓存的头像引用，避免显示错位
     lastAvatarRef.current = null;
@@ -333,15 +382,22 @@ export default function ChatScreen() {
         });
         if (p.avatar_url && character?.name) setOneAvatar(character.name, p.mood, p.avatar_url);
       }
-      if (p.mood_avatar_update && p.mood && p.avatar_url && character?.name) {
-        setOneAvatar(character.name, p.mood, p.avatar_url);
+      if (p.mood_avatar_update && p.mood && p.avatar_url) {
+        const targetChar = p.character || character?.name;
+        if (targetChar) setOneAvatar(targetChar, p.mood, p.avatar_url);
       }
-      if (p.proactive && p.text) setProactiveBanner(p.text);
+      if (p.proactive && p.text) {
+        const pid = p.msg_id ?? `proactive-${Date.now()}`;
+        setMessages((m) =>
+          m.some((it) => it.id === pid)
+            ? m
+            : [...m, { id: pid, role: "assistant", content: p.text }]
+        );
+        setProactiveBanner(p.text);
+        setTimeout(scrollEnd, 50);
+      }
       if ((p.tts || p.tts_stream_end) && p.audio_url) {
-        if (!p.msg_id || !playedTtsIdsRef.current.has(p.msg_id)) {
-          if (p.msg_id) playedTtsIdsRef.current.add(p.msg_id);
-          playTts(p.audio_url, p.msg_id);
-        }
+        scheduleOrPlayTts(p.audio_url, p.msg_id);
         setMessages((m) => m.map((it) => it.id === p.msg_id ? { ...it, tts_audio_url: p.audio_url } : it));
       }
       if (p.image_ready && p.msg_id && p.url) {
@@ -377,9 +433,8 @@ export default function ChatScreen() {
         });
         setSending(false);
         setTyping(false);
-        if (p.tts_audio_url && !playedTtsIdsRef.current.has(p.msg_id)) {
-          playedTtsIdsRef.current.add(p.msg_id);
-          playTts(p.tts_audio_url, p.msg_id);
+        if (p.tts_audio_url) {
+          scheduleOrPlayTts(p.tts_audio_url, p.msg_id);
         }
         setTimeout(scrollEnd, 50);
       }
@@ -432,20 +487,45 @@ export default function ChatScreen() {
             // inverted 列表流式增高时保持最新气泡贴底，避免被输入框遮住
             scrollEnd();
           } else if (e.type === "done") {
+            if (e.skipReply) {
+              // 情绪低落触发安慰来电：移除临时空气泡，保留用户消息并提示来电即将响起
+              setMessages((m) =>
+                m
+                  .filter((it) => it.id !== tempBot.id)
+                  .map((it) => it.id === tempUser.id ? { ...it, id: e.userMsgId } : it)
+              );
+              handle?.close();
+              if (activeStreamRef.current === handle) activeStreamRef.current = null;
+              setSending(false);
+              setTyping(false);
+              if (typingTimerRef.current) { clearTimeout(typingTimerRef.current); typingTimerRef.current = null; }
+              toast("她好像有点担心你，正在给你打电话…");
+              return;
+            }
             setMessages((m) => m.map((it) =>
               it.id === tempUser.id ? { ...it, id: e.userMsgId } :
               it.id === tempBot.id ? { ...it, id: e.msgId ?? it.id, pending: false, tts_audio_url: e.ttsAudioUrl ?? it.tts_audio_url } :
               it
             ));
-            if (e.ttsAudioUrl && e.msgId && !playedTtsIdsRef.current.has(e.msgId)) {
-              playedTtsIdsRef.current.add(e.msgId);
-              playTts(e.ttsAudioUrl, e.msgId);
+            const inBg = AppState.currentState !== "active" || appStateRef.current !== "active";
+            if (inBg) {
+              // 后台保活时 SSE 不断开，由前端主动弹顶部悬浮消息通知（按 msgId 去重），语音延后到用户点进来再播放
+              showChatNotification({
+                charName: charNameRef.current || undefined,
+                text: acc || (e.ttsAudioUrl ? "发来了一条语音消息" : "发来了一条新消息"),
+                sessionId: sid,
+                msgId: e.msgId ?? null,
+              });
+            }
+            if (e.ttsAudioUrl) {
+              scheduleOrPlayTts(e.ttsAudioUrl, e.msgId ?? undefined);
             }
             handle?.close();
             if (activeStreamRef.current === handle) activeStreamRef.current = null;
             setSending(false);
             setTyping(false);
             if (typingTimerRef.current) { clearTimeout(typingTimerRef.current); typingTimerRef.current = null; }
+            notifyChatTurnCompleted();
             // 半自动：回复完成后拉取回复建议
             if (semiAutoRef.current) fetchSuggestions();
           } else if (e.type === "error") {
@@ -860,6 +940,14 @@ export default function ChatScreen() {
           {suggestions.map((sug, i) => (
             <Pressable key={i} style={s.suggestionChip} onPress={() => { setSuggestions([]); sendText(sug); }}>
               <Text style={s.suggestionText} numberOfLines={2}>{sug}</Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : !loading && !sending && messages.length > 0 && !messages.some((m) => m.role === "user") ? (
+        <View style={s.suggestionBar}>
+          {["初次见面，你平时都在忙些什么？", "今天有点累，陪我聊会儿吧", "可以给我唱首歌吗？"].map((starter, i) => (
+            <Pressable key={i} style={s.suggestionChip} onPress={() => sendText(starter)}>
+              <Text style={s.suggestionText} numberOfLines={2}>{starter}</Text>
             </Pressable>
           ))}
         </View>
