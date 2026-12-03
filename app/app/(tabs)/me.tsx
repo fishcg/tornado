@@ -10,6 +10,7 @@ import { useAuth } from "@/store/auth";
 import { useAnnouncements } from "@/store/announcements";
 import { usePoints } from "@/store/points";
 import { confirm, toast, actionSheet, hapticLight } from "@/components/Ui";
+import { openAndroidPermissionGuide } from "@/components/AndroidPermissionGuideHost";
 
 export default function Me() {
   const router = useRouter();
@@ -165,6 +166,15 @@ export default function Me() {
           <Text style={s.entryArrow}>›</Text>
         </View>
       </Pressable>
+
+      {Platform.OS === "android" ? (
+        <Pressable style={s.entry} onPress={openAndroidPermissionGuide}>
+          <Text style={s.entryLabel}>后台消息与来电权限</Text>
+          <View style={s.entryRight}>
+            <Text style={s.entryArrow}>›</Text>
+          </View>
+        </Pressable>
+      ) : null}
 
       <Pressable style={s.btn} onPress={onLogout}>
         <Text style={s.btnText}>退出登录</Text>

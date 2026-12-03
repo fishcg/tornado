@@ -1,4 +1,4 @@
-import { Platform } from "react-native";
+import { Linking, Platform } from "react-native";
 import Constants from "expo-constants";
 import { api } from "@/api/client";
 import type { IncomingCallData } from "@/components/IncomingCall";
@@ -360,3 +360,74 @@ export function subscribeNotifeeEvents(cb: (ev: NotifeeTapEvent) => void): () =>
     try { unsub?.(); } catch {}
   };
 }
+
+export type AndroidBgPermissionStatus = {
+  batteryOptimized: boolean | null;
+  hasPowerManager: boolean;
+  notificationsEnabled: boolean | null;
+};
+
+/** 查询 Android 电池优化、厂商自启动页可用性及通知总开关状态 */
+export async function getAndroidBgPermissionStatus(): Promise<AndroidBgPermissionStatus> {
+  const mod = loadNotifeeSync();
+  if (!mod) return { batteryOptimized: null, hasPowerManager: false, notificationsEnabled: null };
+  const notifee = mod.default;
+  const { AuthorizationStatus } = mod;
+  let batteryOptimized: boolean | null = null;
+  let hasPowerManager = false;
+  let notificationsEnabled: boolean | null = null;
+  try {
+    batteryOptimized = await notifee.isBatteryOptimizationEnabled();
+  } catch {}
+  try {
+    const pm = await notifee.getPowerManagerInfo();
+    hasPowerManager = Boolean(pm?.activity);
+  } catch {}
+  try {
+    const ns = await notifee.getNotificationSettings();
+    if (typeof ns?.authorizationStatus === "number") {
+      notificationsEnabled = ns.authorizationStatus >= (AuthorizationStatus?.AUTHORIZED ?? 1);
+    }
+  } catch {}
+  return { batteryOptimized, hasPowerManager, notificationsEnabled };
+}
+
+/** 跳转本应用系统「通知管理」页 */
+export async function openAndroidNotificationSettings() {
+  const mod = loadNotifeeSync();
+  try {
+    if (mod?.default?.openNotificationSettings) {
+      await mod.default.openNotificationSettings();
+      return;
+    }
+  } catch {}
+  Linking.openSettings().catch(() => {});
+}
+
+/** 跳转本应用系统「电池优化 / 省电策略」页 */
+export async function openAndroidBatterySettings() {
+  const mod = loadNotifeeSync();
+  try {
+    if (mod?.default?.openBatteryOptimizationSettings) {
+      await mod.default.openBatteryOptimizationSettings();
+      return;
+    }
+  } catch {}
+  Linking.openSettings().catch(() => {});
+}
+
+/** 跳转国产厂商（小米/华为/OPPO/vivo/荣耀等）「后台自启动 / 后台管理」页 */
+export async function openAndroidPowerManagerSettings() {
+  const mod = loadNotifeeSync();
+  try {
+    if (mod?.default?.openPowerManagerSettings) {
+      const pm = await mod.default.getPowerManagerInfo?.();
+      if (pm?.activity) {
+        await mod.default.openPowerManagerSettings();
+        return;
+      }
+    }
+  } catch {}
+  Linking.openSettings().catch(() => {});
+}
+

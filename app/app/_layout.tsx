@@ -14,6 +14,7 @@ import { UiHost } from "@/components/Ui";
 import { AchievementHost } from "@/components/AchievementHost";
 import { MilestoneHost } from "@/components/MilestoneHost";
 import { IncomingCallHost, showIncomingCall } from "@/components/IncomingCallHost";
+import { AndroidPermissionGuideHost } from "@/components/AndroidPermissionGuideHost";
 import { UpdateGate } from "@/components/UpdateGate";
 import { AnnouncementHost } from "@/components/AnnouncementHost";
 
@@ -113,6 +114,7 @@ export default function RootLayout() {
       <AchievementHost />
       <MilestoneHost />
       <IncomingCallHost />
+      <AndroidPermissionGuideHost />
       <UpdateGate />
       <AnnouncementHost />
     </SafeAreaProvider>
