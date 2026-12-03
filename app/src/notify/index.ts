@@ -1,5 +1,6 @@
 import { Platform } from "react-native";
 import Constants from "expo-constants";
+import { api } from "@/api/client";
 
 // Expo Go (SDK 53+) 不再支持 expo-notifications，要走 dev client / 真机 build。
 // 这里做成 lazy load + 静默降级：如果不可用，所有 API 都变 no-op。
@@ -27,13 +28,14 @@ export async function setupNotifications() {
   const N = await lazyLoad();
   if (!N) return;
 
+  // 允许通知横幅与铃声正常弹出（聊天页内本身不会发重通知，非当前页/后台必须可见可响）
   N.setNotificationHandler({
     handleNotification: async () => ({
-      shouldShowBanner: false,
-      shouldShowList: false,
-      shouldPlaySound: false,
-      shouldSetBadge: false,
-      shouldShowAlert: false,
+      shouldShowBanner: true,
+      shouldShowList: true,
+      shouldPlaySound: true,
+      shouldSetBadge: true,
+      shouldShowAlert: true,
     }),
   });
 
@@ -70,15 +72,51 @@ export async function ensureNotificationPermission() {
   } catch {}
 }
 
+/** 注册 Expo Push Token 到后端（供切后台/锁屏时的远程来电与消息推送） */
+export async function registerPushToken() {
+  const N = await lazyLoad();
+  if (!N) return;
+  try {
+    const cur = await N.getPermissionsAsync();
+    let status = cur.status;
+    if (status !== "granted") {
+      const req = await N.requestPermissionsAsync({
+        ios: { allowAlert: true, allowBadge: true, allowSound: true },
+      });
+      status = req.status;
+    }
+    if (status !== "granted") return;
+    const projectId =
+      (Constants.expoConfig as any)?.extra?.eas?.projectId ||
+      (Constants as any)?.easConfig?.projectId;
+    if (!projectId) return;
+    const tokenRes = await N.getExpoPushTokenAsync({ projectId });
+    const token = tokenRes?.data;
+    if (token) {
+      await api("POST", "/push-token", { token, platform: Platform.OS }).catch(() => {});
+    }
+  } catch {}
+}
+
+export type NotificationTapData = {
+  type?: string;
+  sessionId: number | null;
+  callLogId?: number | null;
+};
+
 export async function addNotificationResponseListener(
-  cb: (sessionId: number | null) => void
+  cb: (data: NotificationTapData) => void
 ): Promise<{ remove: () => void } | null> {
   const N = await lazyLoad();
   if (!N) return null;
   try {
     return N.addNotificationResponseReceivedListener((resp: any) => {
       const data = resp.notification.request.content.data || {};
-      cb(data.session_id ?? null);
+      cb({
+        type: data.type,
+        sessionId: data.session_id ? Number(data.session_id) : null,
+        callLogId: data.call_log_id ? Number(data.call_log_id) : null,
+      });
     });
   } catch {
     return null;

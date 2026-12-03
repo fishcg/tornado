@@ -512,7 +512,8 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 .bubble-wrap:hover .btn-regen { opacity: 1; pointer-events: auto; }
 .btn-regen:hover { color: var(--accent); }
 
-.btn-del-msg {
+.btn-del-msg,
+.btn-copy-msg {
   opacity: 0;
   pointer-events: none;
   align-self: flex-start;
@@ -529,9 +530,12 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   line-height: 1;
   transition: opacity .15s, color .15s;
 }
-.bubble-wrap:hover .btn-del-msg { opacity: 1; pointer-events: auto; }
+.bubble-wrap:hover .btn-del-msg,
+.bubble-wrap:hover .btn-copy-msg { opacity: 1; pointer-events: auto; }
 .btn-del-msg:hover { color: #e05; }
-.bubble-wrap.user .btn-del-msg { order: -1; }
+.btn-copy-msg:hover { color: var(--accent, #7e6fd0); }
+.bubble-wrap.user .btn-del-msg,
+.bubble-wrap.user .btn-copy-msg { order: -1; }
 
 /* ── 消息内图片 ── */
 .bubble .bubble-img {

@@ -875,7 +875,56 @@ function appendBubble(role, content, extraClass = "", imageUrl = null, msgId = n
   return bubble;
 }
 
+async function copyMessageText(text) {
+  const clean = (text || "").trim();
+  if (!clean) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(clean);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = clean;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    showToast("已复制");
+  } catch {
+    showToast("复制失败");
+  }
+}
+
 function addDelBtn(wrap, msgId) {
+  if (!wrap.querySelector(".btn-copy-msg")) {
+    const getCopyText = () => {
+      const found = allMessages.find((m) => Number(m.id) === Number(msgId));
+      if (found?.content) return found.content;
+      const bubble = wrap.querySelector(".bubble");
+      return bubble ? (bubble.innerText || bubble.textContent || "").trim() : "";
+    };
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "btn-copy-msg";
+    copyBtn.title = "复制这条消息";
+    copyBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+    copyBtn.addEventListener("click", () => copyMessageText(getCopyText()));
+    wrap.appendChild(copyBtn);
+    // 移动端网页支持长按气泡复制
+    const bubble = wrap.querySelector(".bubble");
+    if (bubble && !bubble.dataset.longPressCopy) {
+      bubble.dataset.longPressCopy = "1";
+      let lpTimer = null;
+      bubble.addEventListener("touchstart", () => {
+        lpTimer = setTimeout(() => { copyMessageText(getCopyText()); }, 500);
+      }, { passive: true });
+      const cancelLp = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
+      bubble.addEventListener("touchend", cancelLp, { passive: true });
+      bubble.addEventListener("touchmove", cancelLp, { passive: true });
+      bubble.addEventListener("touchcancel", cancelLp, { passive: true });
+    }
+  }
   if (wrap.querySelector(".btn-del-msg")) return;
   const delBtn = document.createElement("button");
   delBtn.className = "btn-del-msg";
@@ -1510,6 +1559,18 @@ function handleWsPayload(payload) {
   }
   if (payload.relation_milestone) {
     showRelationMilestoneModal(payload);
+  }
+  if (payload.chat_reply && payload.msg_id) {
+    if (payload.session_id && payload.session_id !== currentSessionId) return;
+    if (!document.querySelector(`[data-msg-id="${payload.msg_id}"]`)) {
+      // 移除可能残留的 thinking 占位气泡
+      document.querySelectorAll(".bubble.thinking").forEach((b) => b.closest(".bubble-wrap")?.remove());
+      const bubble = appendBubble("assistant", payload.content || "", "", null, payload.msg_id, new Date().toISOString(), payload.tts_audio_url || null);
+      if (payload.tts_audio_url) {
+        attachTtsPlayer(payload.msg_id, payload.tts_audio_url, true, bubble.closest(".bubble-wrap"));
+      }
+      scrollToBottom();
+    }
   }
   if (payload.tts) {
     if (payload.msg_id && !document.querySelector(`[data-msg-id="${payload.msg_id}"]`)) return;

@@ -1,7 +1,7 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ActivityIndicator, Animated, Easing, FlatList, Image, Keyboard,
+  ActivityIndicator, Animated, AppState, Easing, FlatList, Image, Keyboard,
   Modal, Pressable, StyleSheet, Text, TextInput, View,
 } from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
@@ -13,7 +13,7 @@ import { api, baseUrl, clientHeaders, loadToken } from "@/api/client";
 import { streamChat } from "@/hooks/useSSE";
 import { useWS } from "@/hooks/useWS";
 import { playTts, stopTts, TtsPlayerHost, useTtsPlayingId } from "@/audio/tts";
-import IncomingCall, { type IncomingCallData } from "@/components/IncomingCall";
+import { showIncomingCall, subscribeCallEnded } from "@/components/IncomingCallHost";
 import AvatarsModal from "@/components/AvatarsModal";
 import { confirm, toast, actionSheet, hapticLight } from "@/components/Ui";
 import { moodInfo } from "@/constants/mood";
@@ -24,6 +24,17 @@ import {
 import { useUi } from "@/store/ui";
 import { useAvatars } from "@/store/avatars";
 import { useAuth } from "@/store/auth";
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    const Clipboard = await import("expo-clipboard");
+    if (Clipboard?.setStringAsync) {
+      await Clipboard.setStringAsync(text);
+      return true;
+    }
+  } catch {}
+  return false;
+}
 
 type Msg = {
   id: number | string;
@@ -173,9 +184,9 @@ export default function ChatScreen() {
     if (next) lastAvatarRef.current = next;
     return next || lastAvatarRef.current;
   }, [charAvatars, mood]);
-  const [incomingCall, setIncomingCall] = useState<IncomingCallData | null>(null);
   const listRef = useRef<FlatList<Msg>>(null);
   const autoLoopRef = useRef<any>(null);
+  const appStateRef = useRef(AppState.currentState);
   // 分页：是否还有更早消息、是否正在加载更早
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -239,6 +250,58 @@ export default function ChatScreen() {
   }, [sid, messages, hasMore, loadingMore, normalize]);
 
   useEffect(() => { load(); }, [load]);
+
+  // 订阅全局来电结束事件：将通话记录写回当前会话消息列表
+  useEffect(() => {
+    return subscribeCallEnded((c, answered) => {
+      if (c && c.session_id === sid && c.script && c.msg_id != null) {
+        const tag = answered ? "已接听" : "未接听";
+        const content = `📞 [${tag}] ${c.script}`;
+        setMessages((m) =>
+          m.some((it) => it.id === c.msg_id)
+            ? m.map((it) => it.id === c.msg_id ? { ...it, content } : it)
+            : [...m, { id: c.msg_id!, role: "assistant", content, tts_audio_url: c.audio_url || null }]
+        );
+        setTimeout(scrollEnd, 50);
+      }
+    });
+  }, [sid]);
+
+  // 切到别的应用再切回前台：静默同步最新消息（把在后台生成完的角色回复与语音拉回来）
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", async (st) => {
+      const prev = appStateRef.current;
+      appStateRef.current = st;
+      if (prev !== "active" && st === "active" && sid) {
+        try {
+          const page = await api<any>("GET", `/sessions/${sid}/messages?limit=${PAGE}`);
+          const rawItems = Array.isArray(page) ? page : (page?.items || []);
+          const latest = normalize(rawItems);
+          if (!latest.length) return;
+          setMessages((cur) => {
+            const hasPending = cur.some((it) => it.pending || String(it.id).startsWith("tmp-"));
+            const lastReal = [...cur].reverse().find((it) => typeof it.id === "number");
+            const newest = latest[latest.length - 1];
+            const newerArrived = !lastReal || (typeof newest.id === "number" && newest.id > Number(lastReal.id));
+            if (hasPending || newerArrived) {
+              // 若刚在后台收到新回复且带语音，自动播一次
+              if (newest.role === "assistant" && newest.tts_audio_url && typeof newest.id === "number" && !playedTtsIdsRef.current.has(newest.id)) {
+                playedTtsIdsRef.current.add(newest.id);
+                playTts(newest.tts_audio_url, newest.id);
+              }
+              return latest;
+            }
+            // 也检查已有消息是否新补上了 tts_audio_url / image_url
+            const byId = new Map(latest.map((m) => [m.id, m]));
+            return cur.map((it) => byId.get(it.id) || it);
+          });
+          setSending(false);
+          setTyping(false);
+        } catch {}
+      }
+    });
+    return () => sub.remove();
+  }, [sid, normalize]);
   useEffect(() => {
     // 切角色时清除上一次缓存的头像引用，避免显示错位
     lastAvatarRef.current = null;
@@ -295,9 +358,34 @@ export default function ChatScreen() {
       if (p.image_failed && p.msg_id) {
         setScenePending((cur) => (cur === p.msg_id ? null : cur));
       }
+      if (p.chat_reply && p.msg_id) {
+        setMessages((m) => {
+          const exists = m.some((it) => it.id === p.msg_id);
+          if (exists) {
+            return m.map((it) => it.id === p.msg_id ? { ...it, content: p.content ?? it.content, tts_audio_url: p.tts_audio_url ?? it.tts_audio_url, pending: false } : it);
+          }
+          // 替换临时气泡（用户发消息后切走再回来时）
+          const hasTmpBot = m.some((it) => typeof it.id === "string" && it.id.startsWith("tmp-a-"));
+          if (hasTmpBot) {
+            return m.map((it) =>
+              typeof it.id === "string" && it.id.startsWith("tmp-u-") && p.user_msg_id ? { ...it, id: p.user_msg_id } :
+              typeof it.id === "string" && it.id.startsWith("tmp-a-") ? { id: p.msg_id, role: "assistant", content: p.content || "", tts_audio_url: p.tts_audio_url || null, pending: false } :
+              it
+            );
+          }
+          return [...m, { id: p.msg_id, role: "assistant", content: p.content || "", tts_audio_url: p.tts_audio_url || null }];
+        });
+        setSending(false);
+        setTyping(false);
+        if (p.tts_audio_url && !playedTtsIdsRef.current.has(p.msg_id)) {
+          playedTtsIdsRef.current.add(p.msg_id);
+          playTts(p.tts_audio_url, p.msg_id);
+        }
+        setTimeout(scrollEnd, 50);
+      }
       if (p.incoming_call) {
         const cname = p.char_name || character?.name;
-        setIncomingCall({
+        showIncomingCall({
           call_log_id: p.call_log_id,
           msg_id: p.msg_id,
           session_id: p.session_id,
@@ -533,9 +621,26 @@ export default function ChatScreen() {
   };
 
   const onBubbleLongPress = (item: Msg) => {
-    if (typeof item.id !== "number") return; // 临时气泡不处理
     const isAssistant = item.role === "assistant";
     const items: any[] = [];
+    if (item.content?.trim()) {
+      items.push({
+        label: "复制",
+        onPress: async () => {
+          const ok = await copyToClipboard(item.content.trim());
+          if (ok) {
+            hapticLight();
+            toast("已复制");
+          } else {
+            toast("当前版本暂不支持复制，请更新客户端", "err");
+          }
+        },
+      });
+    }
+    if (typeof item.id !== "number") {
+      if (items.length) actionSheet("操作", items);
+      return;
+    }
     if (isAssistant) {
       items.push({ label: "重新生成", onPress: () => regenerate(item) });
       if (item.tts_audio_url) {
@@ -608,25 +713,6 @@ export default function ChatScreen() {
       keyboardVerticalOffset={0}
     >
       <TtsPlayerHost />
-      <IncomingCall
-        visible={!!incomingCall}
-        data={incomingCall}
-        onClose={(answered) => {
-          const c = incomingCall;
-          setIncomingCall(null);
-          // 通话结束后把电话内容插入当前会话末尾（参考网页：📞 [已接听/未接听] 文案）
-          if (c && c.session_id === sid && c.script && c.msg_id != null) {
-            const tag = answered ? "已接听" : "未接听";
-            const content = `📞 [${tag}] ${c.script}`;
-            setMessages((m) =>
-              m.some((it) => it.id === c.msg_id)
-                ? m.map((it) => it.id === c.msg_id ? { ...it, content } : it)
-                : [...m, { id: c.msg_id!, role: "assistant", content, tts_audio_url: c.audio_url || null }]
-            );
-            setTimeout(scrollEnd, 50);
-          }
-        }}
-      />
       <AvatarsModal
         visible={avatarsOpen}
         onClose={() => setAvatarsOpen(false)}

@@ -1070,8 +1070,8 @@ async function avatarQuotaExhausted(userId) {
 // 同一 (用户,角色,情绪) 的生成复用同一个 Promise，避免预生成与消息路径并发重复生成
 // force=true 用于「手动重生成 / 外貌刚变更」：不复用进行中的任务，确保按新外貌真的重新生成
 const _avatarInflight = new Map();
-async function generateMoodAvatar(mood, userId, { force = false } = {}) {
-  const character = await getCharacterName(userId);
+async function generateMoodAvatar(mood, userId, { force = false, charObj = null } = {}) {
+  const character = charObj?.name || await getCharacterName(userId);
   const key = `${userId ?? "null"}|${character}|${mood}`;
   if (!force) {
     const running = _avatarInflight.get(key);
@@ -1080,17 +1080,18 @@ async function generateMoodAvatar(mood, userId, { force = false } = {}) {
       return running;
     }
   }
-  const task = _generateMoodAvatar(mood, userId, character, { force }).finally(() => {
+  const task = _generateMoodAvatar(mood, userId, character, { force, charObj }).finally(() => {
     if (_avatarInflight.get(key) === task) _avatarInflight.delete(key);
   });
   _avatarInflight.set(key, task);
   return task;
 }
 
-async function _generateMoodAvatar(mood, userId, characterArg = null, { force = false } = {}) {
-  const character = characterArg || await getCharacterName(userId);
-  const appearance = await getCharacterAppearance(userId);
-  const referenceUrl = await getCharacterReferenceImageUrl(userId);
+async function _generateMoodAvatar(mood, userId, characterArg = null, { force = false, charObj = null } = {}) {
+  const targetChar = charObj || (userId != null ? await getActiveCharacter(userId) : null);
+  const character = characterArg || targetChar?.name || await getCharacterName(userId);
+  const appearance = targetChar?.appearance || await getCharacterAppearance(userId);
+  const referenceUrl = targetChar ? (targetChar.reference_image_url || null) : await getCharacterReferenceImageUrl(userId);
   const appearanceHash = computeAppearanceHash(appearance, referenceUrl);
   const existing = await dbGet("SELECT image_url, appearance_hash FROM mood_avatars WHERE `character` = ? AND mood = ? AND (user_id = ? OR user_id IS NULL)", [character, mood, userId ?? null]);
   if (existing && existing.appearance_hash === appearanceHash) return existing.image_url;
@@ -1101,14 +1102,16 @@ async function _generateMoodAvatar(mood, userId, characterArg = null, { force = 
     console.log(`情绪头像退避中 [${character}:${mood}]，${Math.ceil(backoff.remainMs / 60000)} 分钟后重试（已连续失败 ${backoff.failCount} 次: ${backoff.error}）`);
     return existing ? existing.image_url : null;
   }
-  if (await avatarQuotaExhausted(userId)) {
+  // 新角色首次生成头像（!existing）不计入每日重生成配额，避免新建角色因今日配额用完而头像空白
+  const isInitialGen = !existing;
+  if (!isInitialGen && await avatarQuotaExhausted(userId)) {
     console.log(`情绪头像跳过 [${character}:${mood}]：今日头像配额已用完`);
     return existing ? existing.image_url : null;
   }
 
   const settings = userId ? await getUserSettings(userId) : { imageFallbackEnabled: true };
   const moodDesc = MOOD_AVATAR_PROMPTS[mood] || "neutral expression";
-  const prefix = await buildCharacterPromptPrefix(userId);
+  const prefix = targetChar ? buildCharacterPromptPrefixFromCharacter(targetChar) : await buildCharacterPromptPrefix(userId);
   const prompt = `${prefix}，头像特写，${moodDesc}，纯色背景，动漫风格，高质量`;
   const referenceDataUrl = referenceUrl ? await fetchImageAsDataUrl(referenceUrl) : null;
   let url = null;
@@ -1144,12 +1147,15 @@ async function _generateMoodAvatar(mood, userId, characterArg = null, { force = 
   }
   await dbRun("REPLACE INTO mood_avatars (`character`, mood, image_url, appearance_hash, created_at, user_id) VALUES (?, ?, ?, ?, ?, ?)", [character, mood, url, appearanceHash, nowIso(), userId ?? null]);
   await clearAvatarFailure(character, mood, userId);
-  if (userId) {
+  if (userId && !isInitialGen) {
     try {
       await consumeDailyAvatarQuota(userId, 1);
     } catch (e) {
       console.warn(`[头像] 扣减每日配额出错: ${e.message}`);
     }
+  }
+  if (userId) {
+    pushToUser(userId, { mood_avatar_update: true, character, mood, avatar_url: url });
   }
   console.log(`情绪头像生成完成 [${character}:${mood}]: ${url}`);
   return url;
@@ -1165,6 +1171,10 @@ async function pregenerateMoodAvatars(characterName, moodsToGenerate = null, use
     return;
   }
   _pregenerateRunning.add(key);
+  let charObj = opts.charObj || null;
+  if (!charObj && userId != null && characterName) {
+    charObj = await dbGet("SELECT * FROM characters WHERE name = ? AND user_id = ? LIMIT 1", [characterName, userId]).catch(() => null);
+  }
   const moods = moodsToGenerate || Object.keys(MOOD_AVATAR_PROMPTS);
   const deadline = Date.now() + PREGEN_BUDGET_MS;
   let ok = 0, failed = 0, skipped = 0;
@@ -1177,7 +1187,7 @@ async function pregenerateMoodAvatars(characterName, moodsToGenerate = null, use
         break;
       }
       try {
-        const url = await generateMoodAvatar(mood, userId, opts);
+        const url = await generateMoodAvatar(mood, userId, { ...opts, charObj });
         if (url) ok++; else failed++;
       } catch (e) {
         failed++;
@@ -1785,6 +1795,15 @@ async function triggerSpecialCall(sessionId, userId, type, value, { skipSessionC
     audio_url: audioUrl,
     tts_lang: lang
   });
+  if (!hasActiveSessionClient(sessionId)) {
+    sendPushToUser(userId, {
+      title: `${char.name} 来电`,
+      body: script.replace(/[（(][^）)]{0,80}[）)]/g, "").trim().slice(0, 80) || "点开接听",
+      channelId: "incoming-call",
+      priority: "high",
+      data: { type: "incoming_call", session_id: sessionId, call_log_id: callLogResult.insertId }
+    }).catch(() => {});
+  }
   console.log(`[特殊来电] user=${userId} char=${char.name} session=${sessionId} type=${type} value=${value ?? "-"} tts=${audioUrl ? "ok" : "no"}`);
 }
 
@@ -3204,9 +3223,10 @@ async function handleRequest(req, res) {
       send(res, 400, { error: e.code === "ER_DUP_ENTRY" ? "角色名已存在" : "创建失败" });
       return;
     }
-    // 标记本角色的卡片/头像生成在 cost_create_character 内已含，激活时不再扣图片费
-    // （激活走 pregenerateMoodAvatars / generateCharacterCard，这两个内部函数本就不扣费）
+    // 标记本角色的卡片/头像生成在 cost_create_character 内已含，不再额外扣图片费
+    const createdChar = await dbGet("SELECT * FROM characters WHERE id = ? AND user_id = ?", [result.insertId, userId]);
     send(res, 200, { id: result.insertId, name: body.name.trim() });
+    if (createdChar) pregenerateMoodAvatars(createdChar.name, null, userId, { charObj: createdChar }).catch(() => {});
     generateStoryProject(userId, result.insertId, body.story_type || "romance").catch(() => {});
     return;
   }
@@ -3222,8 +3242,6 @@ async function handleRequest(req, res) {
     if (body.is_active) {
       await dbRun("UPDATE characters SET is_active = 0 WHERE user_id = ?", [userId]);
       await dbRun("UPDATE characters SET is_active = 1 WHERE id = ? AND user_id = ?", [charId, userId]);
-      const activated = await dbGet("SELECT name FROM characters WHERE id = ? AND user_id = ?", [charId, userId]);
-      if (activated) pregenerateMoodAvatars(activated.name, null, userId).catch(() => {});
     }
     if (typeof body.name === "string") await dbRun("UPDATE characters SET name = ? WHERE id = ? AND user_id = ?", [body.name.trim(), charId, userId]);
     if (typeof body.appearance === "string") await dbRun("UPDATE characters SET appearance = ? WHERE id = ? AND user_id = ?", [body.appearance.trim(), charId, userId]);
@@ -3234,10 +3252,10 @@ async function handleRequest(req, res) {
     if (typeof body.habits_content === "string") await dbRun("UPDATE characters SET habits_content = ? WHERE id = ? AND user_id = ?", [body.habits_content.trim(), charId, userId]);
     if (typeof body.speech_examples === "string") await dbRun("UPDATE characters SET speech_examples = ? WHERE id = ? AND user_id = ?", [body.speech_examples.trim(), charId, userId]);
     if (typeof body.soul_content === "string") await dbRun("UPDATE characters SET soul_content = ? WHERE id = ? AND user_id = ?", [body.soul_content.trim(), charId, userId]);
+    const updatedChar = await dbGet("SELECT * FROM characters WHERE id = ? AND user_id = ?", [charId, userId]);
     send(res, 200, { ok: true });
-    if (appearanceChanged) {
-      const finalName = typeof body.name === "string" ? body.name.trim() : existing.name;
-      pregenerateMoodAvatars(finalName, null, userId, { force: true }).catch(() => {});
+    if (updatedChar && (body.is_active || appearanceChanged)) {
+      pregenerateMoodAvatars(updatedChar.name, null, userId, { force: appearanceChanged, charObj: updatedChar }).catch(() => {});
     }
     return;
   }
@@ -3452,6 +3470,50 @@ async function handleRequest(req, res) {
     return;
   }
 
+  // POST /push-token — 注册移动端 Expo Push Token（用于后台/锁屏来电与消息推送）
+  if (method === "POST" && pathname === "/push-token") {
+    const body = await readBody(req);
+    const token = String(body.token || "").trim();
+    const platform = String(body.platform || "unknown").slice(0, 32);
+    if (!token || token.length > 255) {
+      send(res, 400, { error: "invalid token" });
+      return;
+    }
+    await dbRun(
+      "REPLACE INTO user_push_tokens (token, user_id, platform, updated_at) VALUES (?, ?, ?, ?)",
+      [token, userId, platform, nowIso()]
+    );
+    send(res, 200, { ok: true });
+    return;
+  }
+
+  // GET /calls/pending — 拉取最近 90 秒内尚未接听/未超时的来电（App 切回前台或点通知时立刻响铃）
+  if (method === "GET" && pathname === "/calls/pending") {
+    const cutoffIso = new Date(Date.now() - 90 * 1000).toISOString();
+    const row = await dbGet(
+      "SELECT id, session_id, msg_id, char_name, script, audio_url, created_at FROM call_logs WHERE user_id = ? AND answered = 0 AND missed = 0 AND created_at >= ? ORDER BY id DESC LIMIT 1",
+      [userId, cutoffIso]
+    );
+    if (!row) {
+      send(res, 200, { call: null });
+      return;
+    }
+    const ttsSettings = await getUserSettings(userId);
+    send(res, 200, {
+      call: {
+        call_log_id: row.id,
+        msg_id: row.msg_id,
+        session_id: row.session_id,
+        char_name: row.char_name,
+        script: row.script,
+        audio_url: row.audio_url || null,
+        tts_lang: ttsSettings.ttsLang || "zh",
+        created_at: row.created_at
+      }
+    });
+    return;
+  }
+
   const callLogAnswerMatch = pathname.match(/^\/call-logs\/(\d+)\/answer$/);
   if (method === "POST" && callLogAnswerMatch) {
     const logId = Number(callLogAnswerMatch[1]);
@@ -3632,23 +3694,47 @@ async function handleRequest(req, res) {
       [userId, requestKey]
     );
     if (previousRequest) {
-      if (previousRequest.status === "completed") {
-        const previousReply = previousRequest.assistant_message_id
-          ? await dbGet("SELECT content, tts_audio_url FROM messages WHERE id = ?", [previousRequest.assistant_message_id])
+      let reqState = previousRequest;
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Access-Control-Allow-Origin": "*" });
+      try { res.write(": connected\n\n"); } catch {}
+      // 若原请求仍在后台执行（如用户切后台后切回重连），通过 SSE 保活等待其完成，不再直接报 409
+      if (reqState.status === "processing") {
+        let waitDisconnected = false;
+        res.on("close", () => { if (!res.writableEnded) waitDisconnected = true; });
+        const deadline = Date.now() + 90 * 1000;
+        let lastBeat = Date.now();
+        while (!waitDisconnected && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 1200));
+          if (waitDisconnected) break;
+          reqState = await dbGet(
+            "SELECT status, user_message_id, assistant_message_id, skip_reply, error_message FROM chat_requests WHERE user_id = ? AND request_id = ?",
+            [userId, requestKey]
+          );
+          if (!reqState || reqState.status !== "processing") break;
+          if (Date.now() - lastBeat >= 4000) {
+            lastBeat = Date.now();
+            try { res.write(": keepalive\n\n"); } catch { break; }
+          }
+        }
+        if (waitDisconnected) return;
+      }
+      if (reqState?.status === "completed") {
+        const previousReply = reqState.assistant_message_id
+          ? await dbGet("SELECT content, tts_audio_url FROM messages WHERE id = ?", [reqState.assistant_message_id])
           : null;
-        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*" });
         if (previousReply?.content) res.write(`data: ${JSON.stringify({ text: previousReply.content })}\n\n`);
         res.write(`data: ${JSON.stringify({
           done: true,
-          msg_id: previousRequest.assistant_message_id ? Number(previousRequest.assistant_message_id) : null,
-          user_msg_id: Number(previousRequest.user_message_id),
-          skip_reply: !!previousRequest.skip_reply,
+          msg_id: reqState.assistant_message_id ? Number(reqState.assistant_message_id) : null,
+          user_msg_id: Number(reqState.user_message_id),
+          skip_reply: !!reqState.skip_reply,
           ...(previousReply?.tts_audio_url ? { tts_audio_url: previousReply.tts_audio_url } : {})
         })}\n\n`);
         res.end();
         return;
       }
-      send(res, previousRequest.status === "processing" ? 409 : 422, { error: previousRequest.error_message || `request_${previousRequest.status}` });
+      res.write(`data: ${JSON.stringify({ error: reqState?.error_message || "回复生成超时，请刷新查看" })}\n\n`);
+      res.end();
       return;
     }
 
@@ -3760,18 +3846,17 @@ async function handleRequest(req, res) {
       "X-Accel-Buffering": "no",
       "Access-Control-Allow-Origin": "*"
     });
+    // 立刻刷出 HTTP 200 响应头，避免代理/移动端首包等待超时
+    try { res.write(": connected\n\n"); } catch {}
     let clientDisconnected = false;
-    const chatAbort = new AbortController();
     res.on("close", () => {
       if (!res.writableEnded) {
+        // 客户端切后台/断网时不中断 LLM 与 TTS，服务端继续完成并落库+推送通知
         clientDisconnected = true;
-        chatAbort.abort();
       }
     });
     let sseKeepalive = null;
     if (holdForVoice) {
-      // 立即写出首字节把 HTTP 200 响应头刷给客户端/代理，避免移动端因首包长时间无数据报 connection abort
-      try { res.write(": connected\n\n"); } catch {}
       // 同步等语音模式下，LLM + TTS 期间每 4 秒发一次 SSE 注释心跳保活
       sseKeepalive = setInterval(() => {
         if (!res.writableEnded && !clientDisconnected) {
@@ -3784,39 +3869,46 @@ async function handleRequest(req, res) {
     let fullReply = "";
     try {
       console.log(`[chat] 开始 LLM 请求 provider=${ttsSettings.llmProvider} holdForVoice=${holdForVoice}`);
-      const { stream, t0 } = await llmChatStream(messages, ttsSettings.llmProvider, chatAbort.signal);
       let firstContent = false;
-      for await (const chunk of stream) {
-        const delta = chunk.choices?.[0]?.delta;
-        if (!delta) continue;
-        if (delta.reasoning_content) {
-          if (!firstContent) process.stdout.write("·");
-        }
-        const text = delta.content || "";
-        if (text) {
-          if (!firstContent) {
-            firstContent = true;
-            console.log(`[chat] 首包延迟 ${Date.now() - t0}ms`);
+      for (let llmAttempt = 1; llmAttempt <= 2; llmAttempt++) {
+        try {
+          const { stream, t0 } = await llmChatStream(messages, ttsSettings.llmProvider, undefined);
+          for await (const chunk of stream) {
+            const delta = chunk.choices?.[0]?.delta;
+            if (!delta) continue;
+            if (delta.reasoning_content) {
+              if (!firstContent) process.stdout.write("·");
+            }
+            const text = delta.content || "";
+            if (text) {
+              if (!firstContent) {
+                firstContent = true;
+                console.log(`[chat] 首包延迟 ${Date.now() - t0}ms`);
+              }
+              fullReply += text;
+              if (!holdForVoice && !clientDisconnected && !res.writableEnded) {
+                try { res.write(`data: ${JSON.stringify({ text })}\n\n`); } catch { clientDisconnected = true; }
+              }
+            }
           }
-          fullReply += text;
-          if (!holdForVoice) res.write(`data: ${JSON.stringify({ text })}\n\n`);
+          break;
+        } catch (attemptErr) {
+          // 尚未输出任何首字前的上游瞬态报错，自动等 1 秒重试一次，减少偶发回复失败
+          if (llmAttempt < 2 && !firstContent) {
+            console.warn(`[chat] LLM 第 ${llmAttempt} 次请求失败，1 秒后重试: ${attemptErr.message}`);
+            await new Promise((r) => setTimeout(r, 1000));
+            continue;
+          }
+          throw attemptErr;
         }
       }
     } catch (err) {
-      if (clientDisconnected || err.name === "AbortError") {
-        await dbRun("DELETE FROM messages WHERE id = ? AND session_id = ?", [userMsgId, sessionId]);
-        await dbRun("DELETE FROM chat_requests WHERE user_id = ? AND request_id = ?", [userId, requestKey]);
-        return;
-      }
       console.error(`[chat] LLM 请求失败: ${err.message}`);
       await dbRun("UPDATE chat_requests SET status = 'failed', error_message = ?, updated_at = ? WHERE user_id = ? AND request_id = ?", [String(err.message).slice(0, 500), nowIso(), userId, requestKey]);
-      res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
-      res.end();
-      return;
-    }
-    if (clientDisconnected) {
-      await dbRun("DELETE FROM messages WHERE id = ? AND session_id = ?", [userMsgId, sessionId]);
-      await dbRun("DELETE FROM chat_requests WHERE user_id = ? AND request_id = ?", [userId, requestKey]);
+      if (!clientDisconnected && !res.writableEnded) {
+        try { res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`); } catch {}
+        try { res.end(); } catch {}
+      }
       return;
     }
 
@@ -3861,7 +3953,11 @@ async function handleRequest(req, res) {
 
     // 回复已落库 → 扣聊天费（带语音按 cost_chat_voice，否则 cost_chat；总开关关时旁路）
     await spendPoints(userId, chatCost, chatReason, `session:${sessionId}`);
-    await dbRun("UPDATE chat_requests SET status = 'completed', assistant_message_id = ?, updated_at = ? WHERE user_id = ? AND request_id = ?", [msgId, nowIso(), userId, requestKey]);
+    if (!holdForVoice) {
+      await dbRun("UPDATE chat_requests SET status = 'completed', assistant_message_id = ?, updated_at = ? WHERE user_id = ? AND request_id = ?", [msgId, nowIso(), userId, requestKey]);
+    } else {
+      await dbRun("UPDATE chat_requests SET assistant_message_id = ?, updated_at = ? WHERE user_id = ? AND request_id = ?", [msgId, nowIso(), userId, requestKey]);
+    }
 
     // 通知前端文字完成，附带图片状态
     const donePayload = { done: true, msg_id: Number(msgId), user_msg_id: Number(userMsgId) };
@@ -3879,8 +3975,8 @@ async function handleRequest(req, res) {
       }
     }
 
-    if (!holdForVoice) {
-      res.write(`data: ${JSON.stringify(donePayload)}\n\n`);
+    if (!holdForVoice && !clientDisconnected && !res.writableEnded) {
+      try { res.write(`data: ${JSON.stringify(donePayload)}\n\n`); } catch { clientDisconnected = true; }
     }
 
     if (imgPrompt && imgAllowed) {
@@ -3997,18 +4093,53 @@ async function handleRequest(req, res) {
 
     if (holdForVoice) {
       const syncAudioUrl = await runChatTts(true);
+      await dbRun("UPDATE chat_requests SET status = 'completed', assistant_message_id = ?, updated_at = ? WHERE user_id = ? AND request_id = ?", [msgId, nowIso(), userId, requestKey]);
       if (syncAudioUrl) donePayload.tts_audio_url = syncAudioUrl;
       if (!clientDisconnected && !res.writableEnded) {
         if (cleanText) res.write(`data: ${JSON.stringify({ text: cleanText })}\n\n`);
         res.write(`data: ${JSON.stringify(donePayload)}\n\n`);
       }
       if (!res.writableEnded) res.end();
-      // 兼容尚未升级的旧版客户端（未读 done.tts_audio_url）：文字发出后立即补推 WS tts；
-      // Web 端 attachTtsPlayer 与新版 App 均有去重，不会重复播放
-      if (syncAudioUrl) {
+      if (clientDisconnected) {
+        // 用户发消息后切走了：通过 WS 补发完整回复 + 发远程推送通知
+        pushToUser(userId, {
+          chat_reply: true,
+          session_id: sessionId,
+          msg_id: Number(msgId),
+          user_msg_id: Number(userMsgId),
+          char_name: charName,
+          content: cleanText,
+          tts_audio_url: syncAudioUrl || null
+        });
+        sendPushToUser(userId, {
+          title: charName,
+          body: cleanText.replace(/[（(][^）)]{0,80}[）)]/g, "").trim().slice(0, 100) || "发来了一条语音消息",
+          channelId: "chat",
+          data: { type: "chat", session_id: sessionId, msg_id: Number(msgId) }
+        }).catch(() => {});
+      } else if (syncAudioUrl) {
+        // 兼容尚未升级的旧版客户端（未读 done.tts_audio_url）：文字发出后立即补推 WS tts；
+        // Web 端 attachTtsPlayer 与新版 App 均有去重，不会重复播放
         setTimeout(() => pushToUser(userId, { tts: true, msg_id: Number(msgId), audio_url: syncAudioUrl }), 50);
       }
     } else {
+      if (clientDisconnected) {
+        pushToUser(userId, {
+          chat_reply: true,
+          session_id: sessionId,
+          msg_id: Number(msgId),
+          user_msg_id: Number(userMsgId),
+          char_name: charName,
+          content: cleanText,
+          tts_audio_url: null
+        });
+        sendPushToUser(userId, {
+          title: charName,
+          body: cleanText.replace(/[（(][^）)]{0,80}[）)]/g, "").trim().slice(0, 100) || "发来了一条新消息",
+          channelId: "chat",
+          data: { type: "chat", session_id: sessionId, msg_id: Number(msgId) }
+        }).catch(() => {});
+      }
       if (ttsSettings.ttsEnabled && ttsChar?.voice_id) {
         runChatTts(false);
       }
@@ -4428,6 +4559,49 @@ function pushToUser(userId, payload) {
   }
 }
 
+function hasActiveSessionClient(sessionId) {
+  const set = sessionClients.get(Number(sessionId));
+  if (!set || set.size === 0) return false;
+  for (const ws of set) {
+    if (ws.readyState === ws.OPEN) return true;
+  }
+  return false;
+}
+
+// 通过 Expo Push API 向后台/锁屏移动端发送远程推送（iOS APNs / Android FCM）
+async function sendPushToUser(userId, { title, body, data = {}, channelId = "chat", priority = "default" }) {
+  try {
+    const rows = await dbAll("SELECT token FROM user_push_tokens WHERE user_id = ?", [userId]);
+    const tokens = rows.map((r) => r.token).filter((t) => /^Expo(nent)?PushToken\[/.test(t));
+    if (!tokens.length) return;
+    const messages = tokens.map((to) => ({
+      to,
+      sound: "default",
+      title: String(title || "Tornado").slice(0, 60),
+      body: String(body || "").slice(0, 140),
+      data,
+      channelId,
+      priority: priority === "high" ? "high" : "default"
+    }));
+    const res = await fetch("https://exp.host/--/api/v2/push/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(messages),
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!res.ok) return;
+    const json = await res.json().catch(() => null);
+    const tickets = Array.isArray(json?.data) ? json.data : [];
+    for (let i = 0; i < tickets.length; i++) {
+      if (tickets[i]?.details?.error === "DeviceNotRegistered" && tokens[i]) {
+        dbRun("DELETE FROM user_push_tokens WHERE token = ?", [tokens[i]]).catch(() => {});
+      }
+    }
+  } catch (err) {
+    console.warn(`[push] 远程推送失败 user=${userId}: ${err.message}`);
+  }
+}
+
 // 每 2 分钟检查一次，超过配置时长没有用户消息则主动发起
 const PROACTIVE_IDLE_MS = PROACTIVE_IDLE_MINUTES * 60 * 1000;
 const PROACTIVE_CHECK_MS = 2 * 60 * 1000;
@@ -4535,7 +4709,8 @@ setInterval(async () => {
   }
 }, PROACTIVE_CHECK_MS);
 
-// ── 角色来电检测（每 1 分钟，按当前活跃 session 维度）────────────────────────
+// ── 角色来电检测（每 1 分钟，扫描最近 12 小时活跃过的会话，不再要求必须停留在聊天页 WS）──
+const _callingSessions = new Set();
 setInterval(async () => {
   const now = Date.now();
   const nowHHMM = new Date().toTimeString().slice(0, 5);
@@ -4544,14 +4719,28 @@ setInterval(async () => {
   const callIdleMs = callIdleMinutes * 60 * 1000;
   const callCooldownMs = Number(await getGlobalSetting("call_cooldown_minutes", "60")) * 60 * 1000;
   const today = new Date().toISOString().slice(0, 10);
+  const activeCutoff = new Date(now - 12 * 60 * 60 * 1000).toISOString();
 
-  // 只处理有活跃 WS 连接的 session
-  const activeSessionIds = [...sessionClients.entries()]
-    .filter(([, set]) => set.size > 0)
-    .map(([sid]) => Number(sid));
-  if (activeSessionIds.length === 0) return;
+  // 取每个用户最近 12 小时内发过消息的最新未归档会话（切屏、切后台、锁屏都能触发）
+  const recentRows = await dbAll(`
+    SELECT m.session_id, s.user_id, MAX(m.created_at) AS last_user_at
+    FROM messages m
+    JOIN sessions s ON s.id = m.session_id
+    WHERE m.role = 'user' AND m.created_at >= ? AND s.archived = 0 AND s.user_id IS NOT NULL
+    GROUP BY m.session_id, s.user_id
+    ORDER BY last_user_at DESC
+  `, [activeCutoff]).catch(() => []);
+  const seenUsers = new Set();
+  const candidateSessions = [];
+  for (const r of recentRows) {
+    if (seenUsers.has(r.user_id)) continue;
+    seenUsers.add(r.user_id);
+    candidateSessions.push({ sessionId: Number(r.session_id), lastUserAt: r.last_user_at });
+  }
+  if (candidateSessions.length === 0) return;
 
-  for (const sessionId of activeSessionIds) {
+  for (const { sessionId, lastUserAt } of candidateSessions) {
+    if (_callingSessions.has(sessionId)) continue;
     const session = await getSession(sessionId);
     if (!session || session.archived) continue;
     const userId = session.user_id;
@@ -4569,12 +4758,6 @@ setInterval(async () => {
     const char = await getSessionCharacter(session, userId);
     if (!char) continue;
 
-    // 最近一条用户消息时间
-    const lastUserMsg = await dbGet(
-      "SELECT MAX(created_at) as last_user_at FROM messages WHERE session_id = ? AND role = 'user'",
-      [sessionId]
-    );
-    const lastUserAt = lastUserMsg?.last_user_at;
     if (!lastUserAt) continue;
 
     const idleMs = now - new Date(lastUserAt).getTime();
@@ -4592,6 +4775,8 @@ setInterval(async () => {
     `, [userId, `${today}%`, char.name]);
     if ((todayMsgs?.n || 0) < callMinMessages) continue;
 
+    _callingSessions.add(sessionId);
+    try {
       console.log(`[来电] user=${userId} char=${char.name} session=${session.id} reason=空闲 今日消息=${todayMsgs.n} 空闲=${Math.round(idleMs / 60000)}分钟 tts=${char.tts_enabled ? "on" : "off"}`);
       await dbRun("UPDATE sessions SET last_call_at = ? WHERE id = ?", [nowIso(), session.id]);
 
@@ -4665,6 +4850,18 @@ setInterval(async () => {
         audio_url: audioUrl,
         tts_lang: lang
       });
+      if (!hasActiveSessionClient(session.id)) {
+        sendPushToUser(userId, {
+          title: `${char.name} 来电`,
+          body: script.replace(/[（(][^）)]{0,80}[）)]/g, "").trim().slice(0, 80) || "点开接听",
+          channelId: "incoming-call",
+          priority: "high",
+          data: { type: "incoming_call", session_id: session.id, call_log_id: callLogId }
+        }).catch(() => {});
+      }
+    } finally {
+      _callingSessions.delete(sessionId);
+    }
   }
 
   // 节日来电检查（每年每节日触发一次，对所有在线用户）

@@ -8,10 +8,11 @@ import { KeyboardProvider } from "react-native-keyboard-controller";
 import { useAuth } from "@/store/auth";
 import { useUi } from "@/store/ui";
 import { setupNotifications, ensureNotificationPermission, addNotificationResponseListener } from "@/notify";
-import { useGlobalNotifier } from "@/hooks/useGlobalNotifier";
+import { useGlobalNotifier, checkPendingIncomingCall } from "@/hooks/useGlobalNotifier";
 import { UiHost } from "@/components/Ui";
 import { AchievementHost } from "@/components/AchievementHost";
 import { MilestoneHost } from "@/components/MilestoneHost";
+import { IncomingCallHost } from "@/components/IncomingCallHost";
 import { UpdateGate } from "@/components/UpdateGate";
 import { AnnouncementHost } from "@/components/AnnouncementHost";
 
@@ -37,8 +38,11 @@ export default function RootLayout() {
     setupNotifications();
     ensureNotificationPermission();
     let sub: { remove: () => void } | null = null;
-    addNotificationResponseListener((sessionId) => {
+    addNotificationResponseListener(({ type, sessionId }) => {
       if (sessionId) router.push(`/chat/${sessionId}`);
+      if (type === "incoming_call") {
+        setTimeout(() => { checkPendingIncomingCall(); }, 300);
+      }
     }).then((s) => { sub = s; });
     return () => { sub?.remove(); };
   }, [router]);
@@ -88,6 +92,7 @@ export default function RootLayout() {
       <UiHost />
       <AchievementHost />
       <MilestoneHost />
+      <IncomingCallHost />
       <UpdateGate />
       <AnnouncementHost />
     </SafeAreaProvider>

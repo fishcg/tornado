@@ -341,6 +341,14 @@ const CREATE_TABLES = [
     KEY idx_auth_user (user_id)
   ) CHARACTER SET utf8mb4`,
 
+  `CREATE TABLE IF NOT EXISTS user_push_tokens (
+    token VARCHAR(255) NOT NULL PRIMARY KEY,
+    user_id INT NOT NULL,
+    platform VARCHAR(32) NOT NULL DEFAULT 'unknown',
+    updated_at VARCHAR(64) NOT NULL,
+    KEY idx_push_tokens_user (user_id)
+  ) CHARACTER SET utf8mb4`,
+
   `CREATE TABLE IF NOT EXISTS chat_requests (
     id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
     user_id INT NOT NULL,

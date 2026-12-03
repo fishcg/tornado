@@ -1,23 +1,34 @@
 import { useEffect, useRef } from "react";
 import { AppState, AppStateStatus } from "react-native";
-import { useRouter, useSegments } from "expo-router";
+import { useSegments } from "expo-router";
 import { useAuth } from "@/store/auth";
-import { wsUrl } from "@/api/client";
-import { showIncomingCallNotification, showChatNotification } from "@/notify";
+import { api, wsUrl } from "@/api/client";
+import { showIncomingCallNotification, showChatNotification, registerPushToken } from "@/notify";
 import { showAchievement } from "@/components/AchievementHost";
 import { showMilestone } from "@/components/MilestoneHost";
+import { showIncomingCall } from "@/components/IncomingCallHost";
+import type { IncomingCallData } from "@/components/IncomingCall";
+
+/** 拉取最近 90 秒内未接听/未超时的来电（用于从后台/锁屏回到前台或点击来电通知时立刻响铃） */
+export async function checkPendingIncomingCall() {
+  try {
+    const res = await api<{ call: IncomingCallData | null }>("GET", "/calls/pending");
+    if (res?.call?.call_log_id) {
+      showIncomingCall(res.call);
+    }
+  } catch {}
+}
 
 // 全局 WS：用 sessionId=0 表示「全用户级监听」，在 App 任何位置都能收到来电 / 新消息
-// 用于本地通知（前台不弹、后台/锁屏弹）
+// 前台任意页面直接弹全局来电界面；后台/锁屏弹高优通知，并在切回前台时自动拉取未接来电
 export function useGlobalNotifier() {
   const signedIn = useAuth((s) => s.signedIn);
   const segments = useSegments();
-  const router = useRouter();
 
   const wsRef = useRef<WebSocket | null>(null);
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
-  // 是否在某个会话的聊天页
   const inChatRef = useRef<{ active: boolean; sid: number | null }>({ active: false, sid: null });
+  const reconnectFnRef = useRef<(() => void) | null>(null);
 
   // 跟踪当前是否在聊天页 + 在哪个会话
   useEffect(() => {
@@ -28,13 +39,28 @@ export function useGlobalNotifier() {
     inChatRef.current = { active: inChat, sid: sidFromRoute };
   }, [segments]);
 
-  // 跟踪前后台
+  // 登录后注册远程推送 token + 检查一次是否有待接来电
+  useEffect(() => {
+    if (!signedIn) return;
+    registerPushToken();
+    checkPendingIncomingCall();
+  }, [signedIn]);
+
+  // 跟踪前后台：从后台/锁屏回到前台时立刻检查未接来电并确保全局 WS 在线
   useEffect(() => {
     const sub = AppState.addEventListener("change", (st) => {
+      const prev = appStateRef.current;
       appStateRef.current = st;
+      if (signedIn && prev !== "active" && st === "active") {
+        checkPendingIncomingCall();
+        const ws = wsRef.current;
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+          reconnectFnRef.current?.();
+        }
+      }
     });
     return () => sub.remove();
-  }, []);
+  }, [signedIn]);
 
   useEffect(() => {
     if (!signedIn) return;
@@ -44,6 +70,7 @@ export function useGlobalNotifier() {
 
     const connect = async () => {
       if (stopped) return;
+      if (timer) { clearTimeout(timer); timer = null; }
       try {
         const url = await wsUrl(0);
         const ws = new WebSocket(url);
@@ -54,15 +81,35 @@ export function useGlobalNotifier() {
           let p: any;
           try { p = JSON.parse(e.data); } catch { return; }
 
-          // 当前 App 在前台 + 在对应会话的聊天页 → 不发系统通知（聊天页内部已处理）
           const inForeground = appStateRef.current === "active";
           const onSameChat = inChatRef.current.active && inChatRef.current.sid === p.session_id;
 
           if (p.incoming_call) {
-            if (!inForeground || !onSameChat) {
+            if (inForeground) {
+              // 前台无论在首页、角色页还是聊天页，直接弹全局来电响铃界面
+              showIncomingCall({
+                call_log_id: p.call_log_id,
+                msg_id: p.msg_id,
+                session_id: p.session_id,
+                char_name: p.char_name,
+                script: p.script,
+                audio_url: p.audio_url,
+                tts_lang: p.tts_lang,
+              });
+            } else {
               showIncomingCallNotification({
                 charName: p.char_name,
                 script: p.script,
+                sessionId: p.session_id,
+              });
+            }
+          }
+          // 后台完成的角色回复（用户发完消息切走了）
+          if (p.chat_reply && p.content) {
+            if (!inForeground || !onSameChat) {
+              showChatNotification({
+                charName: p.char_name,
+                text: p.content,
                 sessionId: p.session_id,
               });
             }
@@ -110,9 +157,11 @@ export function useGlobalNotifier() {
       }
     };
 
+    reconnectFnRef.current = connect;
     connect();
     return () => {
       stopped = true;
+      reconnectFnRef.current = null;
       if (timer) clearTimeout(timer);
       try { wsRef.current?.close(); } catch {}
       wsRef.current = null;
